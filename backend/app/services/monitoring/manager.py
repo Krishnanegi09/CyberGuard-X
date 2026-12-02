@@ -57,6 +57,12 @@ class MonitoringManager:
     def get_allowed_interfaces(self) -> frozenset[str]:
         return self._allowed_interfaces
 
+    def get_available_allowed_interfaces(self) -> list[str]:
+        """Return authorized interfaces that are currently present on the host."""
+        host_ifaces = set(get_system_interfaces())
+        available = [i for i in self._allowed_interfaces if i in host_ifaces]
+        return sorted(available) if available else sorted(self._allowed_interfaces)
+
     def start(
         self,
         organization_id: UUID,

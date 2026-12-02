@@ -1,18 +1,57 @@
-import React, { useState, useEffect } from 'react'
+import React, { useState, useEffect, useCallback } from 'react'
 import {
   RefreshCw,
   AlertTriangle,
   Shield,
+  ShieldCheck,
   ZoomIn,
   ZoomOut,
   Maximize2,
   Lock,
   ChevronRight,
   X,
+  Radio,
+  Wrench,
 } from 'lucide-react'
 
-interface AttackPathStep {
-  nodeId: string
+interface ApiTwinNode {
+  id: string
+  name: string
+  ip: string
+  os: string
+  zone: 'DMZ' | 'INTERNAL' | 'CROWN_JEWELS'
+  status: 'normal' | 'compromised' | 'protected'
+  services: string[]
+  open_ports: number[]
+  findings: string[]
+  connected_to: string[]
+  provenance: 'OBSERVED' | 'DERIVED' | 'SIMULATED'
+}
+
+interface ApiTwinEdge {
+  source: string
+  target: string
+  protocol: string
+  is_attack_path: boolean
+  provenance: 'DERIVED' | 'SIMULATED'
+}
+
+interface ApiTwinWeakness {
+  id: string
+  node_id: string
+  node_name: string
+  ip: string
+  zone: 'DMZ' | 'INTERNAL' | 'CROWN_JEWELS'
+  severity: 'CRITICAL' | 'HIGH' | 'MEDIUM'
+  weakness: string
+  attacker_impact: string
+  resolution: string
+  target_port?: number | null
+  provenance: 'DERIVED' | 'OBSERVED'
+}
+
+interface ApiAttackStep {
+  node_id: string
   name: string
   ip: string
   zone: string
@@ -20,261 +59,398 @@ interface AttackPathStep {
   vulnerability: string
 }
 
-interface AttackTrajectory {
+interface ApiAttackPath {
   id: number
   title: string
-  score: number // 0-100
+  score: number
   likelihood: 'CRITICAL' | 'HIGH' | 'MEDIUM'
-  chokePointNodeId: string
-  chokePointName: string
+  choke_point_node_id: string
+  choke_point_name: string
   mitigation: string
-  steps: AttackPathStep[]
+  steps: ApiAttackStep[]
 }
 
-interface TwinNode {
+interface ApiResolvingSnapshot {
+  baseline_risk: number
+  resolved_risk: number
+  risk_reduction_pct: number
+  severed_paths: number
+  summary: string
+  steps: string[]
+  provenance: 'SIMULATED'
+}
+
+interface ApiTwinSyncStatus {
+  sync_state: 'SYNCHRONIZED' | 'STALE' | 'DISCONNECTED'
+  last_sync_at: string | null
+  total_assets: number
+  online_assets: number
+  stale_assets: number
+  offline_assets: number
+  new_assets_24h: number
+  sources: string[]
+}
+
+interface ApiPredictiveRisk {
+  infrastructure_risk_score: number
+  trend: string
+  predicted_weaknesses: string[]
+  model_version: string
+  confidence: number
+  limitations: string
+  provenance: 'PREDICTED'
+}
+
+interface ApiNetworkInterface {
+  interface: string
+  status: string
+  mac_address?: string | null
+  ipv4_addresses: string[]
+  ipv6_addresses: string[]
+  netmask?: string | null
+  broadcast?: string | null
+  is_primary: boolean
+}
+
+interface ApiConnectedNetwork {
   id: string
-  label: string
+  name: string
+  interface: string
+  subnet_cidr?: string | null
+  gateway_ip?: string | null
+  gateway_mac?: string | null
+  dns_servers: string[]
+  ssid?: string | null
+  status: string
+  provenance: 'OBSERVED'
+}
+
+interface ApiListeningService {
+  port: number
+  protocol: string
+  process: string
+  bind_address: string
+}
+
+interface ApiLocalSystem {
+  id: string
   hostname: string
+  os: string
+  architecture: string
+  primary_ip?: string | null
+  mac_address?: string | null
+  active_interface?: string | null
+  interfaces: ApiNetworkInterface[]
+  listening_ports: ApiListeningService[]
+  provenance: 'OBSERVED'
+}
+
+interface ApiConnectedSystem {
+  id: string
   ip: string
-  zone: 'dmz' | 'internal' | 'crown' | 'external'
-  type: 'server' | 'database' | 'workstation' | 'firewall' | 'attacker'
-  status: 'compromised' | 'protected' | 'normal' | 'source'
-  ports: number[]
-  services: string[]
-  findings: string[]
+  hostname?: string | null
+  mac_address?: string | null
+  interface?: string | null
+  relationship: 'gateway' | 'lan_neighbor' | 'remote_peer' | 'local_service'
+  protocols: string[]
+  remote_ports: number[]
+  local_ports: number[]
+  processes: string[]
+  states: string[]
+  connection_count: number
+  provenance: 'OBSERVED'
+}
+
+interface ApiLocalHostTopology {
+  networks: ApiConnectedNetwork[]
+  system: ApiLocalSystem
+  connected_systems: ApiConnectedSystem[]
+  collected_at: string
+  provenance: 'OBSERVED'
+}
+
+interface TwinGraphResponse {
+  nodes: ApiTwinNode[]
+  edges: ApiTwinEdge[]
+  zones: string[]
+  total_nodes: number
+  sync_status: ApiTwinSyncStatus | null
+  predictive_risk: ApiPredictiveRisk | null
+  weaknesses: ApiTwinWeakness[]
+  attack_paths: ApiAttackPath[]
+  resolving_snapshot: ApiResolvingSnapshot | null
+  local_topology?: ApiLocalHostTopology | null
+  generated_at: string | null
+  provenance: 'OBSERVED' | 'DERIVED' | 'SIMULATED'
+}
+
+interface PositionedNode extends ApiTwinNode {
   x: number
   y: number
 }
-
-const ATTACK_TRAJECTORIES: AttackTrajectory[] = [
-  {
-    id: 1,
-    title: 'External Ingress ➔ Core App Server ➔ SQL Crown Jewel',
-    score: 88,
-    likelihood: 'CRITICAL',
-    chokePointNodeId: 'node-core',
-    chokePointName: 'Core App Server (10.0.0.12)', // cgx-allow: lab replay telemetry
-    mitigation: 'Isolate DMZ Port 21 (vsftpd) and apply dynamic firewall shun on ingress IP.',
-    steps: [
-      {
-        nodeId: 'node-ext',
-        name: 'Lab Adversary Node',
-        ip: '192.168.1.105', // cgx-allow: lab replay telemetry
-        zone: 'External Lab Subnet',
-        action: 'Vertical SYN Reconnaissance on 50+ ports',
-        vulnerability: 'MITRE T1046 (Network Service Discovery)',
-      },
-      {
-        nodeId: 'node-core',
-        name: 'Core App Server',
-        ip: '10.0.0.12', // cgx-allow: lab replay telemetry
-        zone: 'DMZ Perimeter (10.0.0.0/28)', // cgx-allow: lab replay telemetry
-        action: 'Exploit unencrypted FTP daemon & unpatched RPC',
-        vulnerability: 'CVE-2011-2523 / MITRE T1133', // cgx-allow: lab replay telemetry
-      },
-      {
-        nodeId: 'node-db',
-        name: 'Primary SQL Database',
-        ip: '10.0.0.35', // cgx-allow: lab replay telemetry
-        zone: 'Crown Jewels (10.0.0.32/29)', // cgx-allow: lab replay telemetry
-        action: 'Direct lateral reachability across permissive DMZ rule',
-        vulnerability: 'MITRE T1005 (Data from Local System)',
-      },
-    ],
-  },
-  {
-    id: 2,
-    title: 'Phished Workstation ➔ Auth Gateway ➔ SQL Cluster',
-    score: 64,
-    likelihood: 'HIGH',
-    chokePointNodeId: 'node-auth',
-    chokePointName: 'Auth Gateway (10.0.0.18)', // cgx-allow: lab replay telemetry
-    mitigation: 'Enforce MFA challenge & rate-limit SSH connections on port 22.',
-    steps: [
-      {
-        nodeId: 'node-ws',
-        name: 'Operator Workstation',
-        ip: '10.0.0.20', // cgx-allow: lab replay telemetry
-        zone: 'Internal Trust (10.0.0.16/28)', // cgx-allow: lab replay telemetry
-        action: 'Initial compromise via malicious payload execution',
-        vulnerability: 'MITRE T1204 (User Execution)',
-      },
-      {
-        nodeId: 'node-auth',
-        name: 'Auth Gateway',
-        ip: '10.0.0.18', // cgx-allow: lab replay telemetry
-        zone: 'Internal Trust (10.0.0.16/28)', // cgx-allow: lab replay telemetry
-        action: 'High-frequency brute-force authentication',
-        vulnerability: 'MITRE T1110 (Brute Force)',
-      },
-      {
-        nodeId: 'node-db',
-        name: 'Primary SQL Database',
-        ip: '10.0.0.35', // cgx-allow: lab replay telemetry
-        zone: 'Crown Jewels (10.0.0.32/29)', // cgx-allow: lab replay telemetry
-        action: 'Database administrative access via compromised token',
-        vulnerability: 'MITRE T1078 (Valid Accounts)',
-      },
-    ],
-  },
-]
-
-const TWIN_NODES: TwinNode[] = [
-  {
-    id: 'node-ext',
-    label: 'Lab Adversary',
-    hostname: 'adversary-node.lab',
-    ip: '192.168.1.105', // cgx-allow: lab replay telemetry
-    zone: 'external',
-    type: 'attacker',
-    status: 'source',
-    ports: [54101, 54102],
-    services: ['Metasploit Pro', 'Nmap 7.94'],
-    findings: ['Active Reconnaissance Source'],
-    x: 75,
-    y: 180,
-  },
-  {
-    id: 'node-core',
-    label: 'Core App Server',
-    hostname: 'srv-app-core.sec.local',
-    ip: '10.0.0.12', // cgx-allow: lab replay telemetry
-    zone: 'dmz',
-    type: 'server',
-    status: 'compromised',
-    ports: [21, 22, 80, 443],
-    services: ['Nginx 1.26', 'Node.js Express', 'vsftpd 2.3.4'],
-    findings: ['Port scan (vertical) T1046', 'Exposed FTP 21 T1133'],
-    x: 240,
-    y: 180,
-  },
-  {
-    id: 'node-ws',
-    label: 'Operator Station',
-    hostname: 'operator-ws.internal',
-    ip: '10.0.0.20', // cgx-allow: lab replay telemetry
-    zone: 'internal',
-    type: 'workstation',
-    status: 'normal',
-    ports: [22],
-    services: ['macOS Sonoma 14.6', 'OpenSSH 9.4'],
-    findings: [],
-    x: 430,
-    y: 110,
-  },
-  {
-    id: 'node-auth',
-    label: 'Auth Gateway',
-    hostname: 'auth-gw.internal.local',
-    ip: '10.0.0.18', // cgx-allow: lab replay telemetry
-    zone: 'internal',
-    type: 'server',
-    status: 'normal',
-    ports: [22, 6379],
-    services: ['Alpine Linux 3.20', 'OpenSSH 9.7', 'Redis 7.2'],
-    findings: ['Brute force (SSH) T1110'],
-    x: 580,
-    y: 110,
-  },
-  {
-    id: 'node-db',
-    label: 'Primary SQL Cluster',
-    hostname: 'db-primary.crown.local',
-    ip: '10.0.0.35', // cgx-allow: lab replay telemetry
-    zone: 'crown',
-    type: 'database',
-    status: 'protected',
-    ports: [5432, 22],
-    services: ['PostgreSQL 17.2', 'pg_bouncer', 'OpenSSH 9.2'],
-    findings: ['High Value Target (Crown Jewel)'],
-    x: 510,
-    y: 285,
-  },
-]
 
 interface DigitalTwinViewProps {
   organizationId?: string
   getIdToken?: () => Promise<string>
 }
 
-export const DigitalTwinView: React.FC<DigitalTwinViewProps> = ({ organizationId, getIdToken }) => {
+function truncateLabel(value: string, maxLen: number): string {
+  return value.length > maxLen ? `${value.slice(0, maxLen - 1)}…` : value
+}
+
+export const DigitalTwinView: React.FC<DigitalTwinViewProps> = ({
+  organizationId,
+  getIdToken,
+}) => {
+  const [twinData, setTwinData] = useState<TwinGraphResponse | null>(null)
   const [selectedTrajectoryId, setSelectedTrajectoryId] = useState<number>(1)
-  const [activeZoneFilter, setActiveZoneFilter] = useState<'ALL' | 'DMZ' | 'INTERNAL' | 'CROWN'>('ALL')
-  const [inspectedNode, setInspectedNode] = useState<TwinNode | null>(null)
+  const [activeZoneFilter, setActiveZoneFilter] = useState<
+    'ALL' | 'DMZ' | 'INTERNAL' | 'CROWN_JEWELS'
+  >('ALL')
+  const [peerFilter, setPeerFilter] = useState<
+    'ALL' | 'gateway' | 'lan_neighbor' | 'remote_peer' | 'local_service'
+  >('ALL')
+  const [viewMode, setViewMode] = useState<'host' | 'live' | 'resolving'>('host')
+  const [liveSync, setLiveSync] = useState<boolean>(true)
+  const [inspectedNode, setInspectedNode] = useState<PositionedNode | null>(null)
+  const [inspectedHostItem, setInspectedHostItem] = useState<
+    | { kind: 'network'; data: ApiConnectedNetwork }
+    | { kind: 'system'; data: ApiLocalSystem }
+    | { kind: 'peer'; data: ApiConnectedSystem }
+    | null
+  >(null)
   const [zoomLevel, setZoomLevel] = useState<number>(1)
   const [isRebuilding, setIsRebuilding] = useState<boolean>(false)
-  const [twinData, setTwinData] = useState<{ nodes: unknown[]; edges: unknown[]; total_nodes: number } | null>(null)
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null)
+
+  const fetchGraph = useCallback(async () => {
+    if (!organizationId || !getIdToken) return
+    try {
+      const token = await getIdToken()
+      const res = await fetch(
+        `/api/v1/organizations/${encodeURIComponent(organizationId)}/twin/graph`,
+        {
+          headers: { Authorization: `Bearer ${token}` },
+        }
+      )
+      if (res.ok) {
+        const data: TwinGraphResponse = await res.json()
+        setTwinData(data)
+        setLastSyncedAt(new Date().toLocaleTimeString())
+      }
+    } catch (e) {
+      console.warn('Failed to load digital twin graph', e)
+    }
+  }, [organizationId, getIdToken])
 
   useEffect(() => {
-    let mounted = true
-    const fetchGraph = async () => {
-      if (!organizationId || !getIdToken) return
+    if (!organizationId || !getIdToken) return
+    let active = true
+    const load = async () => {
       try {
         const token = await getIdToken()
-        const res = await fetch(`/api/v1/organizations/${encodeURIComponent(organizationId)}/twin/graph`, {
-          headers: { Authorization: `Bearer ${token}` },
-        })
-        if (mounted && res.ok) {
-          const data = await res.json()
+        const res = await fetch(
+          `/api/v1/organizations/${encodeURIComponent(organizationId)}/twin/graph`,
+          {
+            headers: { Authorization: `Bearer ${token}` },
+          }
+        )
+        if (active && res.ok) {
+          const data: TwinGraphResponse = await res.json()
           setTwinData(data)
+          setLastSyncedAt(new Date().toLocaleTimeString())
         }
       } catch (e) {
         console.warn('Failed to load digital twin graph', e)
       }
     }
-    void fetchGraph()
+    void load()
     return () => {
-      mounted = false
+      active = false
     }
   }, [organizationId, getIdToken])
 
-  const activeTrajectory =
-    ATTACK_TRAJECTORIES.find((t) => t.id === selectedTrajectoryId) || ATTACK_TRAJECTORIES[0]
+  // Real-time polling every 4 seconds when Live Sync is active
+  useEffect(() => {
+    if (!liveSync || !organizationId || !getIdToken) return
+    const timer = setInterval(() => {
+      void fetchGraph()
+    }, 4000)
+    return () => clearInterval(timer)
+  }, [liveSync, organizationId, getIdToken, fetchGraph])
 
-  const handleRebuildTwin = () => {
+  const handleRebuildTwin = async () => {
     setIsRebuilding(true)
-    setTimeout(() => {
-      setIsRebuilding(false)
-    }, 900)
+    await fetchGraph()
+    setTimeout(() => setIsRebuilding(false), 300)
   }
 
-  // Determine if a link or node is part of the currently active attack trajectory
-  const isNodeInActiveTrajectory = (nodeId: string) => {
-    return activeTrajectory.steps.some((s) => s.nodeId === nodeId)
+  const nodes = twinData?.nodes ?? []
+  const edges = twinData?.edges ?? []
+  const weaknesses = twinData?.weaknesses ?? []
+  const attackPaths = twinData?.attack_paths ?? []
+  const resolvingSnapshot = twinData?.resolving_snapshot ?? null
+
+  // Position nodes cleanly into 3 non-overlapping trust zone columns
+  const zoneColumns: Record<'DMZ' | 'INTERNAL' | 'CROWN_JEWELS', number> = {
+    DMZ: 135,
+    INTERNAL: 370,
+    CROWN_JEWELS: 605,
   }
 
-  // Zone filter matcher for isolating specific trust boundaries
-  const isZoneMatch = (zone: 'dmz' | 'internal' | 'crown' | 'external') => {
+  const positionedNodes: PositionedNode[] = []
+  const byZone: Record<'DMZ' | 'INTERNAL' | 'CROWN_JEWELS', ApiTwinNode[]> = {
+    DMZ: nodes.filter((n) => n.zone === 'DMZ'),
+    INTERNAL: nodes.filter((n) => n.zone === 'INTERNAL'),
+    CROWN_JEWELS: nodes.filter((n) => n.zone === 'CROWN_JEWELS'),
+  }
+
+  const maxRows = Math.max(
+    1,
+    byZone.DMZ.length,
+    byZone.INTERNAL.length,
+    byZone.CROWN_JEWELS.length
+  )
+  const svgHeight = Math.max(360, 100 + maxRows * 92)
+
+  ;(['DMZ', 'INTERNAL', 'CROWN_JEWELS'] as const).forEach((zoneKey) => {
+    const list = byZone[zoneKey]
+    const totalSpan = list.length * 90
+    const startY = Math.max(105, (svgHeight + 30 - totalSpan) / 2 + 35)
+    list.forEach((node, idx) => {
+      positionedNodes.push({
+        ...node,
+        x: zoneColumns[zoneKey],
+        y: startY + idx * 90,
+      })
+    })
+  })
+
+  const nodeMap = new Map(positionedNodes.map((n) => [n.id, n]))
+
+  const activeTrajectory =
+    attackPaths.find((t) => t.id === selectedTrajectoryId) || attackPaths[0] || null
+
+  const isZoneMatch = (zone: 'DMZ' | 'INTERNAL' | 'CROWN_JEWELS') => {
     if (activeZoneFilter === 'ALL') return true
-    if (activeZoneFilter === 'DMZ') return zone === 'dmz'
-    if (activeZoneFilter === 'INTERNAL') return zone === 'internal'
-    if (activeZoneFilter === 'CROWN') return zone === 'crown'
-    return false
+    return activeZoneFilter === zone
   }
+
+  const isResolvingMode = viewMode === 'resolving'
+  const isHostMode = viewMode === 'host'
+  const localTopo = twinData?.local_topology ?? null
+  const hostNetworks = localTopo?.networks ?? []
+  const hostSystem = localTopo?.system ?? null
+  const filteredPeers = (localTopo?.connected_systems ?? []).filter((p) =>
+    peerFilter === 'ALL' ? true : p.relationship === peerFilter
+  )
+  const hostSvgHeight = Math.max(
+    420,
+    110 + Math.max(hostNetworks.length, 1, filteredPeers.length) * 76
+  )
 
   return (
     <div className="view-container">
       {/* View Header */}
       <div className="view-header">
         <div>
-          <h2 className="view-title">Network Digital Twin & Attack Graph Modeling</h2>
+          <h2 className="view-title">Network Digital Twin &amp; Attack Graph Modeling</h2>
           <p className="view-subtitle">
-            Algorithmic topology compilation (NetworkX) evaluating k-shortest attack trajectories and critical enterprise choke points.
+            Real-time topological twin synthesized from live host discoveries, open ports, and NIDS alerts—highlighting targetable weaknesses and how to resolve them.
           </p>
         </div>
         <div className="header-action-group">
           <button
             type="button"
+            className={`btn-secondary ${liveSync ? 'twin-live-active' : ''}`}
+            onClick={() => setLiveSync((prev) => !prev)}
+            title="Toggle 4-second real-time topology polling"
+          >
+            <Radio size={14} className={liveSync ? 'text-emerald' : ''} />
+            <span>{liveSync ? 'Live Sync: ON' : 'Live Sync: PAUSED'}</span>
+          </button>
+          <button
+            type="button"
             className="btn-secondary"
             onClick={handleRebuildTwin}
             disabled={isRebuilding}
-            title="Re-run reachability analysis against current discovery state"
           >
             <RefreshCw size={14} className={isRebuilding ? 'anim-spin' : ''} />
-            <span>{isRebuilding ? 'Compiling Graph...' : 'Rebuild Twin Snapshot'}</span>
+            <span>{isRebuilding ? 'Syncing...' : 'Rebuild Twin Snapshot'}</span>
           </button>
         </div>
       </div>
+
+      {/* Real-Time Sync & Posture Strip */}
+      {twinData && (
+        <div className="twin-sync-strip">
+          <div className="twin-sync-pill">
+            <span className="twin-sync-label">SYNC STATE</span>
+            <strong
+              className={
+                twinData.sync_status?.sync_state === 'SYNCHRONIZED'
+                  ? 'text-emerald'
+                  : twinData.sync_status?.sync_state === 'STALE'
+                    ? 'text-amber'
+                    : 'text-rose'
+              }
+            >
+              {twinData.sync_status?.sync_state || 'DISCONNECTED'}
+            </strong>
+          </div>
+          <div className="twin-sync-pill">
+            <span className="twin-sync-label">ASSETS</span>
+            <strong>
+              {twinData.total_nodes} Total ({twinData.sync_status?.online_assets ?? 0} Online ·{' '}
+              {twinData.sync_status?.stale_assets ?? 0} Stale)
+            </strong>
+          </div>
+          <div className="twin-sync-pill">
+            <span className="twin-sync-label">WEAKNESSES</span>
+            <strong className={weaknesses.length > 0 ? 'text-rose' : 'text-emerald'}>
+              {weaknesses.length} Identified
+            </strong>
+          </div>
+          <div className="twin-sync-pill">
+            <span className="twin-sync-label">PREDICTED RISK</span>
+            <strong
+              className={
+                (twinData.predictive_risk?.infrastructure_risk_score ?? 0) >= 60
+                  ? 'text-rose'
+                  : 'text-cyan'
+              }
+            >
+              {twinData.predictive_risk?.infrastructure_risk_score ?? 0}/100 (
+              {twinData.predictive_risk?.trend ?? 'STABLE'})
+            </strong>
+          </div>
+        </div>
+      )}
+
+      {/* Resolving Snapshot Summary Banner when in Resolving Mode */}
+      {isResolvingMode && resolvingSnapshot && (
+        <div className="twin-resolving-banner">
+          <div className="twin-resolving-banner-head">
+            <ShieldCheck size={18} className="text-emerald" />
+            <div>
+              <strong>Resolving Snapshot Active (How to Fix Network Weaknesses)</strong>
+              <p>{resolvingSnapshot.summary}</p>
+            </div>
+            <div className="twin-resolving-score-pill mono">
+              <span>Risk: {resolvingSnapshot.baseline_risk}</span>
+              <ChevronRight size={14} />
+              <strong className="text-emerald">
+                {resolvingSnapshot.resolved_risk}/100 (-{resolvingSnapshot.risk_reduction_pct}%)
+              </strong>
+            </div>
+          </div>
+          <ol className="twin-resolving-steps">
+            {resolvingSnapshot.steps.map((step, i) => (
+              <li key={i}>{step}</li>
+            ))}
+          </ol>
+        </div>
+      )}
 
       {/* Main Grid Layout */}
       <div className="twin-layout-split">
@@ -282,24 +458,82 @@ export const DigitalTwinView: React.FC<DigitalTwinViewProps> = ({ organizationId
         <div className="cg-card twin-main-card">
           <div className="card-header">
             <div className="twin-header-left">
-              <h3 className="card-title">Topological Twin Projection (MulVAL Reachability)</h3>
-              <span className="badge-provenance simulated">SIMULATED / OFFLINE GRAPH</span>
+              <h3 className="card-title">Live Topological Twin Projection</h3>
+              <span className={`badge-provenance ${isResolvingMode ? 'simulated' : 'observed'}`}>
+                {isResolvingMode
+                  ? 'RESOLVING SNAPSHOT (SIMULATED)'
+                  : `LIVE REAL-TIME · ${lastSyncedAt || 'SYNCING'}`}
+              </span>
             </div>
 
             {/* Canvas Toolbar */}
             <div className="twin-canvas-controls">
               <div className="zone-filter-pills">
-                {(['ALL', 'DMZ', 'INTERNAL', 'CROWN'] as const).map((z) => (
-                  <button
-                    key={z}
-                    type="button"
-                    className={`zone-pill-btn ${activeZoneFilter === z ? 'active' : ''}`}
-                    onClick={() => setActiveZoneFilter(z)}
-                  >
-                    {z}
-                  </button>
-                ))}
+                <button
+                  type="button"
+                  className={`zone-pill-btn ${viewMode === 'host' ? 'active' : ''}`}
+                  onClick={() => setViewMode('host')}
+                >
+                  Host Topology
+                </button>
+                <button
+                  type="button"
+                  className={`zone-pill-btn ${viewMode === 'live' ? 'active' : ''}`}
+                  onClick={() => setViewMode('live')}
+                >
+                  Trust Zones
+                </button>
+                <button
+                  type="button"
+                  className={`zone-pill-btn ${viewMode === 'resolving' ? 'active' : ''}`}
+                  onClick={() => setViewMode('resolving')}
+                >
+                  Resolving Snapshot
+                </button>
               </div>
+
+              {isHostMode ? (
+                <div className="zone-filter-pills">
+                  {(
+                    [
+                      ['ALL', 'ALL'],
+                      ['gateway', 'GATEWAY'],
+                      ['lan_neighbor', 'LAN'],
+                      ['remote_peer', 'REMOTE'],
+                      ['local_service', 'LOCAL'],
+                    ] as const
+                  ).map(([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      className={`zone-pill-btn ${peerFilter === key ? 'active' : ''}`}
+                      onClick={() => setPeerFilter(key)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <div className="zone-filter-pills">
+                  {(
+                    [
+                      ['ALL', 'ALL'],
+                      ['DMZ', 'DMZ'],
+                      ['INTERNAL', 'INTERNAL'],
+                      ['CROWN_JEWELS', 'CROWN'],
+                    ] as const
+                  ).map(([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      className={`zone-pill-btn ${activeZoneFilter === key ? 'active' : ''}`}
+                      onClick={() => setActiveZoneFilter(key)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              )}
 
               <div className="zoom-btn-group">
                 <button
@@ -332,7 +566,369 @@ export const DigitalTwinView: React.FC<DigitalTwinViewProps> = ({ organizationId
 
           {/* SVG Canvas Area */}
           <div className="full-twin-canvas-wrap">
-            {twinData && twinData.total_nodes === 0 ? (
+            {isHostMode && localTopo && hostSystem ? (
+              <svg
+                viewBox={`0 0 740 ${hostSvgHeight}`}
+                className="full-twin-svg"
+                style={{ transform: `scale(${zoomLevel})`, transformOrigin: 'center center' }}
+              >
+                <defs>
+                  <pattern
+                    id="hostGridPattern"
+                    width="30"
+                    height="30"
+                    patternUnits="userSpaceOnUse"
+                  >
+                    <path
+                      d="M 30 0 L 0 0 0 30"
+                      fill="none"
+                      stroke="rgba(255, 255, 255, 0.03)"
+                      strokeWidth="1"
+                    />
+                  </pattern>
+                </defs>
+
+                <rect width="100%" height="100%" fill="url(#hostGridPattern)" />
+
+                {[
+                  {
+                    title: `CONNECTED NETWORK (${hostNetworks.length})`,
+                    x: 20,
+                    w: 210,
+                    color: '#38bdf8',
+                    fill: 'rgba(6, 182, 212, 0.03)',
+                    headerFill: 'rgba(6, 182, 212, 0.1)',
+                    stroke: 'rgba(6, 182, 212, 0.3)',
+                  },
+                  {
+                    title: 'MY SYSTEM (LAPTOP)',
+                    x: 255,
+                    w: 220,
+                    color: '#34d399',
+                    fill: 'rgba(16, 185, 129, 0.04)',
+                    headerFill: 'rgba(16, 185, 129, 0.12)',
+                    stroke: 'rgba(16, 185, 129, 0.35)',
+                  },
+                  {
+                    title: `CONNECTED SYSTEMS (${filteredPeers.length})`,
+                    x: 495,
+                    w: 225,
+                    color: '#c084fc',
+                    fill: 'rgba(168, 85, 247, 0.03)',
+                    headerFill: 'rgba(168, 85, 247, 0.1)',
+                    stroke: 'rgba(168, 85, 247, 0.3)',
+                  },
+                ].map((col) => (
+                  <g key={col.title}>
+                    <rect
+                      x={col.x}
+                      y={20}
+                      width={col.w}
+                      height={hostSvgHeight - 36}
+                      rx={10}
+                      fill={col.fill}
+                      stroke={col.stroke}
+                      strokeDasharray="4 4"
+                    />
+                    <rect
+                      x={col.x}
+                      y={20}
+                      width={col.w}
+                      height={26}
+                      rx={10}
+                      fill={col.headerFill}
+                    />
+                    <text
+                      x={col.x + 12}
+                      y={37}
+                      fill={col.color}
+                      fontSize="10"
+                      fontFamily="var(--font-mono)"
+                      fontWeight="700"
+                    >
+                      {col.title}
+                    </text>
+                  </g>
+                ))}
+
+                {(() => {
+                  const sysX = 365
+                  const sysY = Math.max(145, hostSvgHeight / 2)
+                  const netStartY = Math.max(
+                    105,
+                    (hostSvgHeight + 30 - hostNetworks.length * 76) / 2 + 25
+                  )
+                  const peerStartY = Math.max(
+                    95,
+                    (hostSvgHeight + 30 - filteredPeers.length * 72) / 2 + 20
+                  )
+
+                  return (
+                    <>
+                      {/* Network -> My System Edges */}
+                      {hostNetworks.map((net, idx) => {
+                        const netY = netStartY + idx * 76
+                        return (
+                          <path
+                            key={`edge-net-${net.id}`}
+                            d={`M 218 ${netY} C 245 ${netY}, 248 ${sysY}, 275 ${sysY}`}
+                            fill="none"
+                            stroke="#38bdf8"
+                            strokeWidth={1.8}
+                            strokeOpacity={0.65}
+                          />
+                        )
+                      })}
+
+                      {/* My System -> Connected Systems Edges */}
+                      {filteredPeers.map((peer, idx) => {
+                        const peerY = peerStartY + idx * 72
+                        const edgeColor =
+                          peer.relationship === 'gateway'
+                            ? '#f59e0b'
+                            : peer.relationship === 'lan_neighbor'
+                              ? '#38bdf8'
+                              : peer.relationship === 'local_service'
+                                ? '#10b981'
+                                : '#a855f7'
+                        return (
+                          <path
+                            key={`edge-peer-${peer.id}`}
+                            d={`M 455 ${sysY} C 480 ${sysY}, 482 ${peerY}, 505 ${peerY}`}
+                            fill="none"
+                            stroke={edgeColor}
+                            strokeWidth={peer.relationship === 'gateway' ? 2 : 1.3}
+                            strokeOpacity={0.6}
+                          />
+                        )
+                      })}
+
+                      {/* Column 1: Connected Network Cards */}
+                      {hostNetworks.length === 0 ? (
+                        <text
+                          x={125}
+                          y={sysY}
+                          textAnchor="middle"
+                          fill="#64748b"
+                          fontSize="10.5"
+                        >
+                          No active network interface
+                        </text>
+                      ) : (
+                        hostNetworks.map((net, idx) => {
+                          const netY = netStartY + idx * 76
+                          const isSelected =
+                            inspectedHostItem?.kind === 'network' &&
+                            inspectedHostItem.data.id === net.id
+                          return (
+                            <g
+                              key={net.id}
+                              transform={`translate(125, ${netY})`}
+                              onClick={() => setInspectedHostItem({ kind: 'network', data: net })}
+                              style={{ cursor: 'pointer' }}
+                            >
+                              <rect
+                                x="-93"
+                                y="-28"
+                                width="186"
+                                height="56"
+                                rx="8"
+                                fill="#0b121a"
+                                stroke={isSelected ? '#ffffff' : '#38bdf8'}
+                                strokeWidth={isSelected ? 2 : 1.5}
+                              />
+                              <circle cx="-78" cy="-9" r="4" fill="#38bdf8" />
+                              <text
+                                x="-68"
+                                y="-5"
+                                fill="#f8fafc"
+                                fontSize="10.5"
+                                fontWeight="700"
+                              >
+                                {truncateLabel(net.name, 19)}
+                              </text>
+                              <text
+                                x="-68"
+                                y="9"
+                                fill="#94a3b8"
+                                fontSize="9"
+                                fontFamily="var(--font-mono)"
+                              >
+                                {net.interface} · {net.subnet_cidr || 'Active Link'}
+                              </text>
+                              <text
+                                x="-68"
+                                y="21"
+                                fill="#38bdf8"
+                                fontSize="8.5"
+                                fontFamily="var(--font-mono)"
+                              >
+                                GW: {net.gateway_ip || 'Direct / None'}
+                              </text>
+                            </g>
+                          )
+                        })
+                      )}
+
+                      {/* Column 2: My System (This Laptop) */}
+                      <g
+                        transform={`translate(${sysX}, ${sysY})`}
+                        onClick={() =>
+                          setInspectedHostItem({ kind: 'system', data: hostSystem })
+                        }
+                        style={{ cursor: 'pointer' }}
+                      >
+                        <rect
+                          x="-90"
+                          y="-48"
+                          width="180"
+                          height="96"
+                          rx="10"
+                          fill="#081a17"
+                          stroke={
+                            inspectedHostItem?.kind === 'system' ? '#ffffff' : '#10b981'
+                          }
+                          strokeWidth={inspectedHostItem?.kind === 'system' ? 2.2 : 1.8}
+                        />
+                        <circle cx="-74" cy="-26" r="4.5" fill="#10b981" />
+                        <text
+                          x="-64"
+                          y="-22"
+                          fill="#f8fafc"
+                          fontSize="11"
+                          fontWeight="700"
+                        >
+                          {truncateLabel(hostSystem.hostname, 18)}
+                        </text>
+                        <text
+                          x="-64"
+                          y="-6"
+                          fill="#34d399"
+                          fontSize="9.5"
+                          fontFamily="var(--font-mono)"
+                        >
+                          {hostSystem.primary_ip || 'No IP'} ({hostSystem.active_interface || 'n/a'})
+                        </text>
+                        <text
+                          x="-64"
+                          y="10"
+                          fill="#94a3b8"
+                          fontSize="8.5"
+                          fontFamily="var(--font-mono)"
+                        >
+                          {truncateLabel(hostSystem.os, 24)}
+                        </text>
+                        <text
+                          x="-64"
+                          y="24"
+                          fill="#94a3b8"
+                          fontSize="8.5"
+                          fontFamily="var(--font-mono)"
+                        >
+                          MAC: {hostSystem.mac_address || 'n/a'}
+                        </text>
+                        <text
+                          x="-64"
+                          y="38"
+                          fill="#38bdf8"
+                          fontSize="8.5"
+                          fontFamily="var(--font-mono)"
+                        >
+                          {hostSystem.listening_ports.length} listening ports · Click to inspect
+                        </text>
+                      </g>
+
+                      {/* Column 3: Connected Systems */}
+                      {filteredPeers.length === 0 ? (
+                        <text
+                          x={608}
+                          y={sysY}
+                          textAnchor="middle"
+                          fill="#64748b"
+                          fontSize="10.5"
+                        >
+                          No connected systems in filter
+                        </text>
+                      ) : (
+                        filteredPeers.map((peer, idx) => {
+                          const peerY = peerStartY + idx * 72
+                          const peerColor =
+                            peer.relationship === 'gateway'
+                              ? '#f59e0b'
+                              : peer.relationship === 'lan_neighbor'
+                                ? '#38bdf8'
+                                : peer.relationship === 'local_service'
+                                  ? '#10b981'
+                                  : '#c084fc'
+                          const isSelected =
+                            inspectedHostItem?.kind === 'peer' &&
+                            inspectedHostItem.data.id === peer.id
+                          const subtitle =
+                            peer.processes.length > 0
+                              ? `${peer.processes.slice(0, 2).join(', ')} · :${peer.remote_ports.slice(0, 3).join(',') || '*'}`
+                              : peer.mac_address
+                                ? `MAC ${peer.mac_address}`
+                                : peer.states[0] || 'OBSERVED'
+
+                          return (
+                            <g
+                              key={peer.id}
+                              transform={`translate(607, ${peerY})`}
+                              onClick={() =>
+                                setInspectedHostItem({ kind: 'peer', data: peer })
+                              }
+                              style={{ cursor: 'pointer' }}
+                            >
+                              <rect
+                                x="-102"
+                                y="-28"
+                                width="204"
+                                height="56"
+                                rx="8"
+                                fill="#0b121a"
+                                stroke={isSelected ? '#ffffff' : peerColor}
+                                strokeWidth={isSelected ? 2 : 1.4}
+                              />
+                              <circle cx="-87" cy="-9" r="4" fill={peerColor} />
+                              <text
+                                x="-77"
+                                y="-5"
+                                fill="#f8fafc"
+                                fontSize="10"
+                                fontWeight="700"
+                                fontFamily="var(--font-mono)"
+                              >
+                                {truncateLabel(peer.ip, 22)}
+                              </text>
+                              <text
+                                x="-77"
+                                y="9"
+                                fill={peerColor}
+                                fontSize="8.5"
+                                fontFamily="var(--font-mono)"
+                              >
+                                {peer.relationship.toUpperCase()}
+                                {peer.protocols.length > 0 ? ` · ${peer.protocols.join('/')}` : ''}
+                                {peer.connection_count > 0 ? ` (${peer.connection_count})` : ''}
+                              </text>
+                              <text
+                                x="-77"
+                                y="21"
+                                fill="#94a3b8"
+                                fontSize="8.5"
+                                fontFamily="var(--font-mono)"
+                              >
+                                {truncateLabel(subtitle, 26)}
+                              </text>
+                            </g>
+                          )
+                        })
+                      )}
+                    </>
+                  )
+                })()}
+              </svg>
+            ) : twinData && twinData.total_nodes === 0 ? (
               <div
                 style={{
                   display: 'flex',
@@ -350,518 +946,640 @@ export const DigitalTwinView: React.FC<DigitalTwinViewProps> = ({ organizationId
                 <span style={{ fontSize: '15px', fontWeight: 600, color: 'var(--text-primary)' }}>
                   No Discovered Topology In This Organization
                 </span>
-                <span style={{ fontSize: '12px', color: 'var(--text-secondary)', maxWidth: '440px', textAlign: 'center' }}>
-                  The Digital Twin synthesizes live graph models directly from verified host observations. Define an active network scope and run discovery scanning to populate nodes and simulate attack reachability.
+                <span
+                  style={{
+                    fontSize: '12.5px',
+                    color: 'var(--text-secondary)',
+                    maxWidth: '460px',
+                    textAlign: 'center',
+                    lineHeight: 1.5,
+                  }}
+                >
+                  The Digital Twin replicates your real network directly from observed hosts and ports. Run a discovery scan in <strong>Scopes &amp; Scans</strong> to populate live nodes, weaknesses, and attack paths.
                 </span>
               </div>
             ) : (
-            <svg
-              viewBox="0 0 740 370"
-              className="full-twin-svg"
-              style={{ transform: `scale(${zoomLevel})`, transformOrigin: 'center center' }}
-            >
-              <defs>
-                {/* Laser Threat Gradient */}
-                <linearGradient id="threatBeam" x1="0%" y1="0%" x2="100%" y2="100%">
-                  <stop offset="0%" stopColor="#ff4d6a" />
-                  <stop offset="100%" stopColor="#ef4444" />
-                </linearGradient>
+              <svg
+                viewBox={`0 0 740 ${svgHeight}`}
+                className="full-twin-svg"
+                style={{ transform: `scale(${zoomLevel})`, transformOrigin: 'center center' }}
+              >
+                <defs>
+                  <pattern
+                    id="twinGridPattern"
+                    width="30"
+                    height="30"
+                    patternUnits="userSpaceOnUse"
+                  >
+                    <path
+                      d="M 30 0 L 0 0 0 30"
+                      fill="none"
+                      stroke="rgba(255, 255, 255, 0.03)"
+                      strokeWidth="1"
+                    />
+                  </pattern>
+                </defs>
 
-                {/* Subtle Grid Pattern */}
-                <pattern id="twinGridPattern" width="30" height="30" patternUnits="userSpaceOnUse">
-                  <path d="M 30 0 L 0 0 0 30" fill="none" stroke="rgba(255, 255, 255, 0.03)" strokeWidth="1" />
-                </pattern>
+                <rect width="100%" height="100%" fill="url(#twinGridPattern)" />
 
-                {/* Compromised Glow Filter */}
-                <filter id="compromisedGlow" x="-30%" y="-30%" width="160%" height="160%">
-                  <feDropShadow dx="0" dy="0" stdDeviation="5" floodColor="#ef4444" floodOpacity="0.65" />
-                </filter>
-                <filter id="crownJewelGlow" x="-30%" y="-30%" width="160%" height="160%">
-                  <feDropShadow dx="0" dy="0" stdDeviation="5" floodColor="#10b981" floodOpacity="0.5" />
-                </filter>
-              </defs>
+                {/* 3 Clean Non-Overlapping Trust Zone Columns */}
+                {(
+                  [
+                    {
+                      key: 'DMZ' as const,
+                      title: 'DMZ PERIMETER',
+                      x: 25,
+                      w: 220,
+                      color: '#38bdf8',
+                      fill: 'rgba(6, 182, 212, 0.03)',
+                      headerFill: 'rgba(6, 182, 212, 0.1)',
+                      stroke: 'rgba(6, 182, 212, 0.3)',
+                    },
+                    {
+                      key: 'INTERNAL' as const,
+                      title: 'INTERNAL TRUST',
+                      x: 260,
+                      w: 220,
+                      color: '#a5b4fc',
+                      fill: 'rgba(99, 102, 241, 0.03)',
+                      headerFill: 'rgba(99, 102, 241, 0.1)',
+                      stroke: 'rgba(99, 102, 241, 0.3)',
+                    },
+                    {
+                      key: 'CROWN_JEWELS' as const,
+                      title: 'CROWN JEWELS',
+                      x: 495,
+                      w: 220,
+                      color: '#34d399',
+                      fill: 'rgba(16, 185, 129, 0.03)',
+                      headerFill: 'rgba(16, 185, 129, 0.1)',
+                      stroke: 'rgba(16, 185, 129, 0.3)',
+                    },
+                  ]
+                ).map((z) => (
+                  <g
+                    key={z.key}
+                    style={{
+                      opacity: isZoneMatch(z.key) ? 1 : 0.18,
+                      transition: 'opacity 0.2s ease',
+                    }}
+                  >
+                    <rect
+                      x={z.x}
+                      y={20}
+                      width={z.w}
+                      height={svgHeight - 36}
+                      rx={10}
+                      fill={z.fill}
+                      stroke={z.stroke}
+                      strokeDasharray="4 4"
+                    />
+                    <rect
+                      x={z.x}
+                      y={20}
+                      width={z.w}
+                      height={26}
+                      rx={10}
+                      fill={z.headerFill}
+                    />
+                    <text
+                      x={z.x + 12}
+                      y={37}
+                      fill={z.color}
+                      fontSize="10"
+                      fontFamily="var(--font-mono)"
+                      fontWeight="700"
+                    >
+                      {z.title} ({byZone[z.key].length})
+                    </text>
+                  </g>
+                ))}
 
-              {/* Background Canvas Grid */}
-              <rect width="100%" height="100%" fill="url(#twinGridPattern)" />
+                {/* Edges */}
+                {edges.map((edge, idx) => {
+                  const src = nodeMap.get(edge.source)
+                  const dst = nodeMap.get(edge.target)
+                  if (!src || !dst) return null
 
-              {/* ZONE CONTAINERS - With dedicated header strips so lines NEVER overlap text */}
-              <g className="zone-boundaries">
-                {/* 1. External Ingress Zone */}
-                <g
-                  className="zone-group"
-                  style={{
-                    opacity: isZoneMatch('external') ? 1 : 0.15,
-                    transition: 'opacity 0.25s ease',
-                  }}
-                >
-                  <rect
-                    x="20"
-                    y="30"
-                    width="110"
-                    height="310"
-                    rx="10"
-                    fill="rgba(239, 68, 68, 0.02)"
-                    stroke={activeZoneFilter === 'ALL' ? 'rgba(239, 68, 68, 0.2)' : 'rgba(239, 68, 68, 0.4)'}
-                    strokeDasharray="4 4"
-                  />
-                  {/* Dedicated Header Bar */}
-                  <rect x="20" y="30" width="110" height="26" rx="10" fill="rgba(239, 68, 68, 0.08)" />
-                  <text x="30" y="47" fill="#f87171" fontSize="10" fontFamily="var(--font-mono)" fontWeight="700">
-                    LAB ADVERSARY
-                  </text>
-                </g>
+                  const isAttack = edge.is_attack_path
+                  const blocked = isResolvingMode && isAttack
+                  const stroke = blocked
+                    ? '#10b981'
+                    : isAttack
+                      ? '#f43f5e'
+                      : 'rgba(148, 163, 184, 0.35)'
 
-                {/* 2. DMZ Perimeter Subnet: 10.0.0.0/28 */} // cgx-allow: lab replay telemetry
-                <g
-                  className="zone-group"
-                  style={{
-                    opacity: isZoneMatch('dmz') ? 1 : 0.15,
-                    transition: 'opacity 0.25s ease',
-                  }}
-                >
-                  <rect
-                    x="150"
-                    y="30"
-                    width="180"
-                    height="310"
-                    rx="10"
-                    fill={activeZoneFilter === 'DMZ' ? 'rgba(6, 182, 212, 0.06)' : 'rgba(6, 182, 212, 0.02)'}
-                    stroke={activeZoneFilter === 'DMZ' ? '#06b6d4' : 'rgba(6, 182, 212, 0.25)'}
-                    strokeWidth={activeZoneFilter === 'DMZ' ? 2 : 1}
-                    strokeDasharray="4 4"
-                  />
-                  <rect x="150" y="30" width="180" height="26" rx="10" fill="rgba(6, 182, 212, 0.08)" />
-                  <text x="162" y="47" fill="#38bdf8" fontSize="10" fontFamily="var(--font-mono)" fontWeight="700">
-                    DMZ PERIMETER · 10.0.0.0/28 // cgx-allow: lab replay telemetry
-                  </text>
-                </g>
-
-                {/* 3. Internal Trust Subnet: 10.0.0.16/28 */} // cgx-allow: lab replay telemetry
-                <g
-                  className="zone-group"
-                  style={{
-                    opacity: isZoneMatch('internal') ? 1 : 0.15,
-                    transition: 'opacity 0.25s ease',
-                  }}
-                >
-                  <rect
-                    x="350"
-                    y="30"
-                    width="370"
-                    height="160"
-                    rx="10"
-                    fill={activeZoneFilter === 'INTERNAL' ? 'rgba(148, 163, 184, 0.06)' : 'rgba(148, 163, 184, 0.02)'}
-                    stroke={activeZoneFilter === 'INTERNAL' ? '#38bdf8' : 'rgba(148, 163, 184, 0.2)'}
-                    strokeWidth={activeZoneFilter === 'INTERNAL' ? 2 : 1}
-                    strokeDasharray="4 4"
-                  />
-                  <rect x="350" y="30" width="370" height="26" rx="10" fill="rgba(148, 163, 184, 0.06)" />
-                  <text x="362" y="47" fill="#94a3b8" fontSize="10" fontFamily="var(--font-mono)" fontWeight="700">
-                    INTERNAL TRUST · 10.0.0.16/28 // cgx-allow: lab replay telemetry
-                  </text>
-                </g>
-
-                {/* 4. Crown Jewels Subnet: 10.0.0.32/29 (Protected DB Core) */} // cgx-allow: lab replay telemetry
-                <g
-                  className="zone-group"
-                  style={{
-                    opacity: isZoneMatch('crown') ? 1 : 0.15,
-                    transition: 'opacity 0.25s ease',
-                  }}
-                >
-                  <rect
-                    x="350"
-                    y="210"
-                    width="370"
-                    height="130"
-                    rx="10"
-                    fill={activeZoneFilter === 'CROWN' ? 'rgba(16, 185, 129, 0.06)' : 'rgba(16, 185, 129, 0.02)'}
-                    stroke={activeZoneFilter === 'CROWN' ? '#10b981' : 'rgba(16, 185, 129, 0.25)'}
-                    strokeWidth={activeZoneFilter === 'CROWN' ? 2 : 1}
-                    strokeDasharray="4 4"
-                  />
-                  <rect x="350" y="210" width="370" height="26" rx="10" fill="rgba(16, 185, 129, 0.08)" />
-                  <text x="362" y="227" fill="#34d399" fontSize="10" fontFamily="var(--font-mono)" fontWeight="700">
-                    CROWN JEWELS · 10.0.0.32/29 // cgx-allow: lab replay telemetry
-                  </text>
-                </g>
-              </g>
-
-              {/* ROUTED LINKS (Orthogonal / Smooth Curves with Ample Clearance) */}
-              <g className="topology-links">
-                {/* Baseline Normal Connections */}
-                {/* WS -> Auth GW */}
-                <path
-                  d="M 430 110 L 580 110"
-                  fill="none"
-                  stroke={selectedTrajectoryId === 2 ? '#ef4444' : 'rgba(148, 163, 184, 0.2)'}
-                  strokeWidth={selectedTrajectoryId === 2 ? 2.5 : 1.5}
-                  strokeDasharray={selectedTrajectoryId === 2 ? '6 4' : undefined}
-                  style={{
-                    opacity: isZoneMatch('internal') ? 1 : 0.12,
-                    transition: 'opacity 0.25s ease',
-                  }}
-                />
-
-                {/* Auth GW -> SQL DB */}
-                <path
-                  d="M 580 110 L 580 285 L 510 285"
-                  fill="none"
-                  stroke={selectedTrajectoryId === 2 ? '#ef4444' : 'rgba(148, 163, 184, 0.2)'}
-                  strokeWidth={selectedTrajectoryId === 2 ? 2.5 : 1.5}
-                  strokeDasharray={selectedTrajectoryId === 2 ? '6 4' : undefined}
-                  style={{
-                    opacity: isZoneMatch('internal') || isZoneMatch('crown') ? 1 : 0.12,
-                    transition: 'opacity 0.25s ease',
-                  }}
-                />
-
-                {/* Core App -> WS (Internal connection) */}
-                <path
-                  d="M 240 180 C 300 180, 360 110, 430 110"
-                  fill="none"
-                  stroke="rgba(148, 163, 184, 0.18)"
-                  strokeWidth="1.5"
-                  style={{
-                    opacity: isZoneMatch('dmz') || isZoneMatch('internal') ? 1 : 0.12,
-                    transition: 'opacity 0.25s ease',
-                  }}
-                />
-
-                {/* TRAJECTORY #1 ACTIVE PATH: Ext Ingress -> Core App -> SQL DB */}
-                {/* 1. Attacker -> Core App Server */}
-                <path
-                  d="M 75 180 L 240 180"
-                  fill="none"
-                  stroke={selectedTrajectoryId === 1 ? 'url(#threatBeam)' : 'rgba(239, 68, 68, 0.3)'}
-                  strokeWidth={selectedTrajectoryId === 1 ? 3 : 1.5}
-                  strokeDasharray={selectedTrajectoryId === 1 ? '6 4' : undefined}
-                  className={selectedTrajectoryId === 1 ? 'anim-threat-beam' : ''}
-                  style={{
-                    opacity: isZoneMatch('external') || isZoneMatch('dmz') ? 1 : 0.12,
-                    transition: 'opacity 0.25s ease',
-                  }}
-                />
-
-                {/* 2. Core App Server -> SQL DB (Routed cleanly with cubic bezier avoiding zone headers) */}
-                <path
-                  d="M 240 180 C 300 180, 320 285, 510 285"
-                  fill="none"
-                  stroke={selectedTrajectoryId === 1 ? 'url(#threatBeam)' : 'rgba(148, 163, 184, 0.2)'}
-                  strokeWidth={selectedTrajectoryId === 1 ? 3 : 1.5}
-                  strokeDasharray={selectedTrajectoryId === 1 ? '6 4' : undefined}
-                  className={selectedTrajectoryId === 1 ? 'anim-threat-beam' : ''}
-                  style={{
-                    opacity: isZoneMatch('dmz') || isZoneMatch('crown') ? 1 : 0.12,
-                    transition: 'opacity 0.25s ease',
-                  }}
-                />
-
-                {/* Threat Pulse Particle */}
-                {selectedTrajectoryId === 1 && (
-                  <circle cx="150" cy="180" r="4.5" fill="#ffffff">
-                    <animate attributeName="cx" from="75" to="240" dur="1.8s" repeatCount="indefinite" />
-                  </circle>
-                )}
-              </g>
-
-              {/* NODE HARDWARE/SERVICE CARDS */}
-              <g className="topology-nodes">
-                {TWIN_NODES.map((node) => {
-                  const isInPath = isNodeInActiveTrajectory(node.id)
-                  const isChoke = activeTrajectory.chokePointNodeId === node.id
-                  const isSelected = inspectedNode?.id === node.id
-                  const isMatch = isZoneMatch(node.zone)
+                  const midX = (src.x + dst.x) / 2
+                  const midY = (src.y + dst.y) / 2
 
                   return (
-                    <g
-                      key={node.id}
-                      transform={`translate(${node.id === 'node-core' ? node.x - 55 : node.x - 45}, ${
-                        node.y - 25
-                      })`}
-                      className="node-card-group"
-                      onClick={() => setInspectedNode(node)}
-                      style={{
-                        cursor: 'pointer',
-                        opacity: isMatch ? 1 : 0.18,
-                        filter: isMatch ? 'none' : 'grayscale(80%)',
-                        transition: 'opacity 0.25s ease, filter 0.25s ease',
-                      }}
-                    >
-                      {/* Node Card Box */}
-                      <rect
-                        x="0"
-                        y="0"
-                        width={node.id === 'node-core' ? 110 : 90}
-                        height="52"
-                        rx="7"
-                        fill="#14171c"
-                        stroke={
-                          isSelected
-                            ? '#06b6d4'
-                            : isChoke
-                            ? '#ef4444'
-                            : isInPath
-                            ? '#f59e0b'
-                            : node.status === 'compromised'
-                            ? '#ef4444'
-                            : node.status === 'protected'
-                            ? '#10b981'
-                            : '#2a313d'
-                        }
-                        strokeWidth={isSelected ? 2.5 : isChoke ? 2 : 1.2}
-                        filter={
-                          isChoke || node.status === 'compromised'
-                            ? 'url(#compromisedGlow)'
-                            : node.status === 'protected'
-                            ? 'url(#crownJewelGlow)'
-                            : undefined
-                        }
-                      />
-
-                      {/* Header Line */}
+                    <g key={`${edge.source}-${edge.target}-${idx}`}>
                       <line
-                        x1="0"
-                        y1="22"
-                        x2={node.id === 'node-core' ? 110 : 90}
-                        y2="22"
-                        stroke="rgba(255, 255, 255, 0.07)"
-                        strokeWidth="1"
+                        x1={src.x + 74}
+                        y1={src.y}
+                        x2={dst.x - 74}
+                        y2={dst.y}
+                        stroke={stroke}
+                        strokeWidth={isAttack ? 2.4 : 1.3}
+                        strokeDasharray={blocked ? '4 4' : isAttack ? '6 3' : undefined}
                       />
-
-                      {/* Status Pip */}
-                      <circle
-                        cx="10"
-                        cy="11"
-                        r="3.5"
-                        fill={
-                          node.status === 'compromised'
-                            ? '#ef4444'
-                            : node.status === 'protected'
-                            ? '#10b981'
-                            : node.status === 'source'
-                            ? '#f59e0b'
-                            : '#94a3b8'
-                        }
-                      />
-
-                      {/* Node Title */}
-                      <text
-                        x="20"
-                        y="14"
-                        fill="#f2f4f6"
-                        fontSize="9.5"
-                        fontWeight="600"
-                        fontFamily="var(--font-sans)"
-                      >
-                        {node.label}
-                      </text>
-
-                      {/* IP Address Pill */}
-                      <text
-                        x="10"
-                        y="38"
-                        fill={node.status === 'compromised' ? '#ff4d6a' : '#38bdf8'}
-                        fontSize="9"
-                        fontFamily="var(--font-mono)"
-                        fontWeight="500"
-                      >
-                        {node.ip}
-                      </text>
-
-                      {/* Choke Point Alert Glyph */}
-                      {isChoke && (
-                        <g transform={`translate(${node.id === 'node-core' ? 92 : 72}, 4)`}>
-                          <circle cx="6" cy="6" r="6" fill="#ef4444" />
-                          <text x="6" y="9.5" fill="#ffffff" fontSize="8" fontWeight="bold" textAnchor="middle">
-                            !
+                      {blocked && (
+                        <g transform={`translate(${midX}, ${midY})`}>
+                          <rect
+                            x="-28"
+                            y="-10"
+                            width="56"
+                            height="20"
+                            rx="10"
+                            fill="#06281e"
+                            stroke="#10b981"
+                            strokeWidth="1.2"
+                          />
+                          <text
+                            x="0"
+                            y="3"
+                            textAnchor="middle"
+                            fontSize="8.5"
+                            fontWeight="700"
+                            fill="#34d399"
+                          >
+                            BLOCKED
                           </text>
                         </g>
                       )}
                     </g>
                   )
                 })}
-              </g>
-            </svg>
+
+                {/* Nodes — clean card geometry with zero text overlap */}
+                {positionedNodes.map((node) => {
+                  const effectiveStatus = isResolvingMode ? 'protected' : node.status
+                  const strokeColor =
+                    effectiveStatus === 'compromised'
+                      ? '#f43f5e'
+                      : effectiveStatus === 'protected'
+                        ? '#10b981'
+                        : '#38bdf8'
+
+                  const isSelected = inspectedNode?.id === node.id
+                  const zoneVisible = isZoneMatch(node.zone)
+
+                  return (
+                    <g
+                      key={node.id}
+                      transform={`translate(${node.x}, ${node.y})`}
+                      onClick={() => setInspectedNode(node)}
+                      style={{
+                        cursor: 'pointer',
+                        opacity: zoneVisible ? 1 : 0.2,
+                        transition: 'opacity 0.2s ease',
+                      }}
+                    >
+                      <rect
+                        x="-74"
+                        y="-30"
+                        width="148"
+                        height="60"
+                        rx="8"
+                        fill="#0b121a"
+                        stroke={isSelected ? '#ffffff' : strokeColor}
+                        strokeWidth={isSelected ? 2 : 1.5}
+                      />
+                      {/* Status indicator dot on far left (never touches label) */}
+                      <circle cx="-58" cy="-10" r="4.5" fill={strokeColor} />
+                      <text
+                        x="-48"
+                        y="-6"
+                        fill="#f8fafc"
+                        fontSize="10.5"
+                        fontWeight="700"
+                      >
+                        {truncateLabel(node.name, 16)}
+                      </text>
+                      <text
+                        x="-48"
+                        y="10"
+                        fill="#94a3b8"
+                        fontSize="9.5"
+                        fontFamily="var(--font-mono)"
+                      >
+                        {node.ip}
+                      </text>
+                      <text
+                        x="-48"
+                        y="22"
+                        fill={strokeColor}
+                        fontSize="8"
+                        fontFamily="var(--font-mono)"
+                      >
+                        {isResolvingMode
+                          ? 'RESOLVED / PROTECTED'
+                          : node.open_ports.length > 0
+                            ? `Ports: ${node.open_ports.slice(0, 4).join(', ')}`
+                            : 'No open ports'}
+                      </text>
+                    </g>
+                  )
+                })}
+              </svg>
             )}
           </div>
 
-          {/* Graph Legend */}
-          <div className="twin-canvas-footer">
-            <div className="twin-legend-group">
-              <span className="legend-item">
-                <span className="legend-line normal" /> Observed Route
-              </span>
-              <span className="legend-item">
-                <span className="legend-line threat" /> Active Attack Trajectory
-              </span>
-              <span className="legend-item">
-                <span className="legend-pip choke" /> Critical Choke Point
-              </span>
-              <span className="legend-item">
-                <span className="legend-pip crown" /> Crown Jewel Target
-              </span>
-            </div>
+          {/* Canvas Legend */}
+          <div className="twin-legend-strip">
+            <span className="legend-item">
+              <span className="legend-dot" style={{ background: '#38bdf8' }} />
+              Normal Observed Host
+            </span>
+            <span className="legend-item">
+              <span className="legend-dot" style={{ background: '#f43f5e' }} />
+              Targetable Weakness / Alert
+            </span>
+            <span className="legend-item">
+              <span className="legend-dot" style={{ background: '#10b981' }} />
+              Protected / Resolved
+            </span>
           </div>
         </div>
 
-        {/* Right: Attack Trajectories & Remediation Panel */}
-        <div className="twin-side-panel">
+        {/* Right: Weaknesses & Attack Paths */}
+        <div className="twin-side-column">
+          {/* Targeted Weaknesses Card */}
           <div className="cg-card">
             <div className="card-header">
               <div>
-                <h3 className="card-title">Attack Trajectories (K-Shortest)</h3>
-                <p className="card-subtitle">Algorithmic paths ranked by reachability risk</p>
+                <h3 className="card-title">Targetable Network Weaknesses</h3>
+                <p className="card-subtitle">
+                  Vulnerable services &amp; alerts an attacker can exploit ({weaknesses.length})
+                </p>
+              </div>
+              {weaknesses.length > 0 && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() =>
+                    setViewMode((prev) => (prev === 'live' ? 'resolving' : 'live'))
+                  }
+                >
+                  <Wrench size={13} />
+                  <span>{isResolvingMode ? 'View Live' : 'Show Fix'}</span>
+                </button>
+              )}
+            </div>
+
+            {weaknesses.length === 0 ? (
+              <div className="twin-empty-side">
+                <ShieldCheck size={20} className="text-emerald" />
+                <span>No high-risk exposed ports or open NIDS alerts detected on current hosts.</span>
+              </div>
+            ) : (
+              <div className="twin-weakness-list">
+                {weaknesses.map((w) => (
+                  <div key={w.id} className="twin-weakness-card">
+                    <div className="twin-weakness-top">
+                      <span className={`traj-likelihood-badge ${w.severity.toLowerCase()}`}>
+                        {w.severity}
+                      </span>
+                      <span className="mono text-cyan" style={{ fontSize: '11.5px' }}>
+                        {w.node_name} ({w.ip})
+                      </span>
+                    </div>
+                    <div className="twin-weakness-title">{w.weakness}</div>
+                    <div className="twin-weakness-impact">
+                      <strong>Target Risk:</strong> {w.attacker_impact}
+                    </div>
+                    <div className="twin-weakness-fix">
+                      <strong>How to Resolve:</strong> {w.resolution}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Attack Trajectories Card */}
+          <div className="cg-card">
+            <div className="card-header">
+              <div>
+                <h3 className="card-title">Attack Trajectories</h3>
+                <p className="card-subtitle">Live reachability paths toward Crown Jewels</p>
               </div>
             </div>
 
-            <div className="path-list">
-              {ATTACK_TRAJECTORIES.map((traj) => {
-                const isActive = selectedTrajectoryId === traj.id
-                return (
-                  <div
-                    key={traj.id}
-                    className={`path-item ${isActive ? 'active' : ''}`}
-                    onClick={() => setSelectedTrajectoryId(traj.id)}
-                    role="button"
-                    tabIndex={0}
-                  >
-                    <div className="path-header">
-                      <span className="path-num">Trajectory #{traj.id}</span>
-                      <span className={`badge-severity ${traj.likelihood.toLowerCase()}`}>
-                        {traj.score}% Risk
-                      </span>
-                    </div>
-
-                    <h4 className="path-name">{traj.title}</h4>
-
-                    {/* Step Breadcrumbs */}
-                    <div className="path-steps-flow">
-                      {traj.steps.map((st, i) => (
-                        <React.Fragment key={st.nodeId}>
-                          <span className="step-crumb mono">{st.name}</span>
-                          {i < traj.steps.length - 1 && <ChevronRight size={11} className="crumb-arrow" />}
-                        </React.Fragment>
-                      ))}
-                    </div>
-
-                    {/* Choke Point Callout */}
-                    <div className="path-chokepoint">
-                      <AlertTriangle size={13} className="text-crimson" />
-                      <div>
-                        <span className="choke-label">Critical Choke Point:</span>{' '}
-                        <span className="choke-val mono">{traj.chokePointName}</span>
+            {attackPaths.length === 0 ? (
+              <div className="twin-empty-side">
+                <Shield size={18} className="text-muted" />
+                <span>No multi-zone lateral attack trajectories detected.</span>
+              </div>
+            ) : (
+              <div className="trajectories-list">
+                {attackPaths.map((traj) => {
+                  const isActive = activeTrajectory?.id === traj.id
+                  return (
+                    <div
+                      key={traj.id}
+                      className={`trajectory-card ${isActive ? 'active' : ''}`}
+                      onClick={() => setSelectedTrajectoryId(traj.id)}
+                    >
+                      <div className="traj-header">
+                        <span className="traj-id mono">PATH #{traj.id}</span>
+                        <span className={`traj-likelihood-badge ${traj.likelihood.toLowerCase()}`}>
+                          {traj.score}% Risk
+                        </span>
+                      </div>
+                      <h4 className="traj-title">{traj.title}</h4>
+                      <div className="traj-choke">
+                        <AlertTriangle size={12} className="text-rose" />
+                        <span>Choke Point: {traj.choke_point_name}</span>
+                      </div>
+                      <div className="traj-mitigation">
+                        <Lock size={12} className="text-cyan" />
+                        <span>{traj.mitigation}</span>
                       </div>
                     </div>
-
-                    {/* Recommended Mitigation */}
-                    <div className="path-remedy">
-                      <Shield size={13} className="text-cyan" />
-                      <div>
-                        <span className="remedy-label">Intervention:</span>{' '}
-                        <span className="remedy-val">{traj.mitigation}</span>
-                      </div>
-                    </div>
-                  </div>
-                )
-              })}
-            </div>
+                  )
+                })}
+              </div>
+            )}
           </div>
         </div>
       </div>
 
-      {/* Node Inspector Drawer */}
+      {/* Host Topology Inspector Modal */}
+      {inspectedHostItem && (
+        <div className="incident-drawer-overlay" onClick={() => setInspectedHostItem(null)}>
+          <div className="modal-dialog-box" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <div>
+                <h3 className="modal-title">
+                  {inspectedHostItem.kind === 'network'
+                    ? inspectedHostItem.data.name
+                    : inspectedHostItem.kind === 'system'
+                      ? inspectedHostItem.data.hostname
+                      : inspectedHostItem.data.ip}
+                </h3>
+                <span className="mono text-muted" style={{ fontSize: '12px' }}>
+                  {inspectedHostItem.kind === 'network'
+                    ? `Interface ${inspectedHostItem.data.interface} · ${inspectedHostItem.data.status.toUpperCase()} · OBSERVED`
+                    : inspectedHostItem.kind === 'system'
+                      ? `${inspectedHostItem.data.primary_ip || 'No IP'} · ${inspectedHostItem.data.os} · OBSERVED`
+                      : `${inspectedHostItem.data.relationship.toUpperCase()} · ${inspectedHostItem.data.protocols.join('/') || 'NEIGHBOR'} · OBSERVED`}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="btn-icon-close"
+                onClick={() => setInspectedHostItem(null)}
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div className="modal-body" style={{ maxHeight: '65vh', overflowY: 'auto' }}>
+              {inspectedHostItem.kind === 'network' && (
+                <>
+                  <p>
+                    <strong>Interface:</strong> {inspectedHostItem.data.interface}
+                  </p>
+                  <p>
+                    <strong>Subnet CIDR:</strong> {inspectedHostItem.data.subnet_cidr || 'Not reported'}
+                  </p>
+                  <p>
+                    <strong>Gateway IP:</strong> {inspectedHostItem.data.gateway_ip || 'None'}
+                    {inspectedHostItem.data.gateway_mac
+                      ? ` (${inspectedHostItem.data.gateway_mac})`
+                      : ''}
+                  </p>
+                  <p>
+                    <strong>DNS Servers:</strong>{' '}
+                    {inspectedHostItem.data.dns_servers.length > 0
+                      ? inspectedHostItem.data.dns_servers.join(', ')
+                      : 'System resolver'}
+                  </p>
+                </>
+              )}
+
+              {inspectedHostItem.kind === 'system' && (
+                <>
+                  <p>
+                    <strong>Primary IP / MAC:</strong> {inspectedHostItem.data.primary_ip || 'None'} ·{' '}
+                    {inspectedHostItem.data.mac_address || 'n/a'}
+                  </p>
+                  <p>
+                    <strong>Active Interfaces ({inspectedHostItem.data.interfaces.length}):</strong>
+                  </p>
+                  <ul style={{ margin: '4px 0 12px 18px', fontSize: '12px' }}>
+                    {inspectedHostItem.data.interfaces.map((iface) => (
+                      <li key={iface.interface} className="mono">
+                        {iface.interface} ({iface.status}) — IPv4:{' '}
+                        {iface.ipv4_addresses.join(', ') || 'none'}
+                        {iface.mac_address ? ` · MAC ${iface.mac_address}` : ''}
+                      </li>
+                    ))}
+                  </ul>
+                  <p>
+                    <strong>
+                      Listening Services ({inspectedHostItem.data.listening_ports.length}):
+                    </strong>
+                  </p>
+                  <ul style={{ margin: '4px 0 0 18px', fontSize: '12px' }}>
+                    {inspectedHostItem.data.listening_ports.map((svc, idx) => (
+                      <li key={`${svc.port}-${svc.protocol}-${svc.process}-${idx}`} className="mono">
+                        {svc.protocol} {svc.bind_address}:{svc.port} — {svc.process}
+                      </li>
+                    ))}
+                  </ul>
+                </>
+              )}
+
+              {inspectedHostItem.kind === 'peer' && (
+                <>
+                  <p>
+                    <strong>Relationship:</strong> {inspectedHostItem.data.relationship}
+                  </p>
+                  <p>
+                    <strong>MAC / Interface:</strong>{' '}
+                    {inspectedHostItem.data.mac_address || 'n/a'} ·{' '}
+                    {inspectedHostItem.data.interface || 'routed'}
+                  </p>
+                  <p>
+                    <strong>Active Processes:</strong>{' '}
+                    {inspectedHostItem.data.processes.length > 0
+                      ? inspectedHostItem.data.processes.join(', ')
+                      : 'None (ARP/NDP cache entry)'}
+                  </p>
+                  <p>
+                    <strong>Remote Ports:</strong>{' '}
+                    {inspectedHostItem.data.remote_ports.length > 0
+                      ? inspectedHostItem.data.remote_ports.join(', ')
+                      : 'None'}
+                  </p>
+                  <p>
+                    <strong>Local Ports:</strong>{' '}
+                    {inspectedHostItem.data.local_ports.length > 0
+                      ? inspectedHostItem.data.local_ports.join(', ')
+                      : 'None'}
+                  </p>
+                  <p>
+                    <strong>Connection States:</strong>{' '}
+                    {inspectedHostItem.data.states.join(', ') || 'None'} (
+                    {inspectedHostItem.data.connection_count} socket(s))
+                  </p>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Host Topology Inspector Modal */}
+      {inspectedHostItem && (
+        <div
+          className="incident-drawer-overlay"
+          onClick={() => setInspectedHostItem(null)}
+        >
+          <div className="modal-dialog-box" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <div>
+                <h3 className="modal-title">
+                  {inspectedHostItem.kind === 'network'
+                    ? inspectedHostItem.data.name
+                    : inspectedHostItem.kind === 'system'
+                      ? inspectedHostItem.data.hostname
+                      : inspectedHostItem.data.ip}
+                </h3>
+                <span className="mono text-muted" style={{ fontSize: '12px' }}>
+                  {inspectedHostItem.kind === 'network'
+                    ? `Interface ${inspectedHostItem.data.interface} · ${inspectedHostItem.data.status} · OBSERVED`
+                    : inspectedHostItem.kind === 'system'
+                      ? `${inspectedHostItem.data.os} · ${inspectedHostItem.data.primary_ip || 'No IP'} · OBSERVED`
+                      : `${inspectedHostItem.data.relationship.toUpperCase()} · ${inspectedHostItem.data.connection_count} socket(s) · OBSERVED`}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="btn-icon-close"
+                onClick={() => setInspectedHostItem(null)}
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div className="modal-body">
+              {inspectedHostItem.kind === 'network' && (
+                <>
+                  <p>
+                    <strong>Subnet / CIDR:</strong>{' '}
+                    {inspectedHostItem.data.subnet_cidr || 'Not assigned'}
+                  </p>
+                  <p>
+                    <strong>Default Gateway:</strong>{' '}
+                    {inspectedHostItem.data.gateway_ip || 'None'}{' '}
+                    {inspectedHostItem.data.gateway_mac
+                      ? `(${inspectedHostItem.data.gateway_mac})`
+                      : ''}
+                  </p>
+                  <p>
+                    <strong>DNS Servers:</strong>{' '}
+                    {inspectedHostItem.data.dns_servers.length > 0
+                      ? inspectedHostItem.data.dns_servers.join(', ')
+                      : 'System default'}
+                  </p>
+                </>
+              )}
+
+              {inspectedHostItem.kind === 'system' && (
+                <>
+                  <p>
+                    <strong>Primary MAC / Interface:</strong>{' '}
+                    {inspectedHostItem.data.mac_address || 'Unknown'} on{' '}
+                    {inspectedHostItem.data.active_interface || 'Unknown'}
+                  </p>
+                  <p>
+                    <strong>Active Interfaces:</strong>{' '}
+                    {inspectedHostItem.data.interfaces
+                      .map(
+                        (i) =>
+                          `${i.interface} (${i.ipv4_addresses[0] || i.ipv6_addresses[0] || 'no ip'})`
+                      )
+                      .join(', ')}
+                  </p>
+                  <p>
+                    <strong>Listening Services ({inspectedHostItem.data.listening_ports.length}):</strong>
+                  </p>
+                  <div style={{ maxHeight: '180px', overflowY: 'auto', fontSize: '12px' }}>
+                    {inspectedHostItem.data.listening_ports.map((svc, idx) => (
+                      <div key={idx} className="mono" style={{ padding: '2px 0' }}>
+                        {svc.protocol} {svc.bind_address}:{svc.port} — {svc.process}
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
+
+              {inspectedHostItem.kind === 'peer' && (
+                <>
+                  <p>
+                    <strong>MAC Address / Interface:</strong>{' '}
+                    {inspectedHostItem.data.mac_address || 'Off-subnet / Unknown'}{' '}
+                    {inspectedHostItem.data.interface
+                      ? `(${inspectedHostItem.data.interface})`
+                      : ''}
+                  </p>
+                  <p>
+                    <strong>Local Processes:</strong>{' '}
+                    {inspectedHostItem.data.processes.length > 0
+                      ? inspectedHostItem.data.processes.join(', ')
+                      : 'None (ARP/NDP neighbor)'}
+                  </p>
+                  <p>
+                    <strong>Protocols &amp; Remote Ports:</strong>{' '}
+                    {inspectedHostItem.data.protocols.join(', ') || 'L2/L3'}{' '}
+                    {inspectedHostItem.data.remote_ports.length > 0
+                      ? `→ ports ${inspectedHostItem.data.remote_ports.join(', ')}`
+                      : ''}
+                  </p>
+                  <p>
+                    <strong>States:</strong>{' '}
+                    {inspectedHostItem.data.states.join(', ') || 'OBSERVED'}
+                  </p>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Node Inspector Modal */}
       {inspectedNode && (
         <div className="incident-drawer-overlay" onClick={() => setInspectedNode(null)}>
-          <div className="incident-drawer" onClick={(e) => e.stopPropagation()}>
-            <div className="drawer-header">
+          <div className="modal-dialog-box" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
               <div>
-                <div className="drawer-badges">
-                  <span className={`badge-severity ${inspectedNode.status}`}>
-                    {inspectedNode.status.toUpperCase()}
-                  </span>
-                  <span className="incident-id-tag mono">{inspectedNode.ip}</span>
-                  <span className="tag-zone">{inspectedNode.zone.toUpperCase()}</span>
-                </div>
-                <h2 className="drawer-title">{inspectedNode.label}</h2>
+                <h3 className="modal-title">{inspectedNode.name}</h3>
+                <span className="mono text-muted" style={{ fontSize: '12px' }}>
+                  {inspectedNode.ip} · {inspectedNode.zone} · {inspectedNode.os}
+                </span>
               </div>
               <button
                 type="button"
                 className="btn-icon-close"
                 onClick={() => setInspectedNode(null)}
-                aria-label="Close"
               >
                 <X size={16} />
               </button>
             </div>
-
-            <div className="drawer-body">
-              <div className="drawer-section">
-                <h4 className="drawer-section-title">Network Identity</h4>
-                <div className="drawer-info-grid">
-                  <div className="info-cell">
-                    <span className="cell-label">HOSTNAME</span>
-                    <span className="cell-val mono">{inspectedNode.hostname}</span>
-                  </div>
-                  <div className="info-cell">
-                    <span className="cell-label">IP ADDRESS</span>
-                    <span className="cell-val mono text-cyan">{inspectedNode.ip}</span>
-                  </div>
-                  <div className="info-cell">
-                    <span className="cell-label">DEVICE TYPE</span>
-                    <span className="cell-val" style={{ textTransform: 'capitalize' }}>
-                      {inspectedNode.type}
-                    </span>
-                  </div>
-                  <div className="info-cell">
-                    <span className="cell-label">TOPOLOGY STATUS</span>
-                    <span className="cell-val">{inspectedNode.status}</span>
-                  </div>
-                </div>
-              </div>
-
-              <div className="drawer-section">
-                <h4 className="drawer-section-title">Active Services & Ports</h4>
-                <div className="drawer-services-list">
-                  {inspectedNode.services.map((svc, i) => (
-                    <div key={i} className="service-chip-row">
-                      <span className="service-port mono">Port {inspectedNode.ports[i] || '—'}</span>
-                      <span className="service-banner">{svc}</span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-
-              {inspectedNode.findings.length > 0 && (
-                <div className="drawer-section">
-                  <h4 className="drawer-section-title">Correlated Reachability Findings</h4>
-                  <div className="findings-list">
-                    {inspectedNode.findings.map((f, i) => (
-                      <div key={i} className="finding-item-row critical">
-                        <AlertTriangle size={14} className="text-crimson" />
-                        <span className="finding-title">{f}</span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              <div className="drawer-section">
-                <h4 className="drawer-section-title">Defensive Twin Actions</h4>
-                <div className="drawer-actions-row">
-                  <button
-                    type="button"
-                    className="btn-primary"
-                    onClick={() => {
-                      alert(`Isolating node ${inspectedNode.ip} in MulVAL topological twin model.`)
-                      setInspectedNode(null)
-                    }}
-                  >
-                    <Lock size={13} />
-                    <span>Simulate Node Severance</span>
-                  </button>
-                </div>
-              </div>
+            <div className="modal-body">
+              <p>
+                <strong>Observed Services:</strong>{' '}
+                {inspectedNode.services.length > 0
+                  ? inspectedNode.services.join(', ')
+                  : 'None recorded'}
+              </p>
+              <p>
+                <strong>Findings / Weaknesses:</strong>{' '}
+                {inspectedNode.findings.length > 0
+                  ? inspectedNode.findings.join(' · ')
+                  : 'No active findings'}
+              </p>
             </div>
           </div>
         </div>

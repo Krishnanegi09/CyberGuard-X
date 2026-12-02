@@ -141,6 +141,20 @@ The frontend and API communication layers were recently audited and upgraded aga
 5. **TopBar & Controls Uniformity**:
    - Locked all interactive controls (`.search-wrap`, `.action-btn-danger`, `.theme-toggle-btn`, `.icon-btn`, `.avatar-btn`) to exact **36px** baselines with right-aligned telemetry badges.
 
+6. **Wire NIDS Per-Packet & ML Flow Inspection (2026-11-26)**:
+   - Extended `packet_parser.py` to extract `icmp_type` / `icmp_code` for IPv4 ICMP and IPv6 ICMPv6 frames.
+   - Upgraded `NIDSEngine` (`nids_engine.py`) with per-packet and windowed rules: `NIDS-004` (TCP NULL), `NIDS-005` (TCP XMAS), `NIDS-006` (TCP FIN), `NIDS-007` (TCP SYN-FIN), `NIDS-008` (Restricted Port SYN Probe), `NIDS-009` (TCP SYN Flood), `NIDS-010` (ICMP Flood & Ping Sweep), `NIDS-011` (SSH/RDP Brute Force), and `NIDS-012` (Oversized DNS / Amplification).
+   - Increased capture queue capacity to `16384`, wired all alerts through `alert_handler` for PostgreSQL persistence, and integrated live Random Forest (`NIDS-ML-001`) flow scoring inside `capture_service.py`. Verified on live loopback (`lo0`) BPF capture (`10/10` packets processed, `0` drops).
+
+7. **Visual Before/After Snapshot Simulator & Real-Time Digital Twin Engine (2026-11-26)**:
+   - Built modular `backend/app/digital_twin/` (`sync_engine.py`, `vulnerability_model.py`, `attack_graph.py`, `simulator.py`) supporting real-time asset/staleness synchronization (`SYNCHRONIZED`, `STALE`, `DISCONNECTED`), `potential` CVE matching, evidence-backed edges, isolated what-if simulations (`POST /twin/simulate`), and historical reconstruction (`GET /twin/history`).
+   - Fixed SVG label overlap in `DigitalTwinView.tsx`, added 4-second live polling, Targetable Network Weaknesses, and a **Live State ↔ Resolving Snapshot** toggle.
+   - Upgraded `SimulationsView.tsx` with side-by-side **Before vs. After** topology diagrams, Step-by-Step Story mode, and JSON snapshot export.
+
+8. **Autonomous AI SOC Engine & Evidence-Cited Copilot (2026-11-26)**:
+   - Built `backend/app/detection/` (`correlator.py`, `investigator.py`, `copilot.py`) and `/api/v1/organizations/{org_id}/soc/*` endpoints (`overview`, `incidents`, `investigate`, `copilot`).
+   - Replaced hardcoded `SAMPLE_INCIDENTS` in `IncidentsView.tsx` with live correlated incidents, the Autonomous AI Investigation Agent drawer (separating confirmed facts, hypotheses, unverified possibilities, missing evidence, and policy decisions), and the interactive AI SOC Analyst Copilot.
+
 ---
 
 ## 5. Verification Scorecard & Metrics Baseline
@@ -156,6 +170,8 @@ The frontend and API communication layers were recently audited and upgraded aga
 | **Dependency Security Audit** | `pip-audit --progress-spinner off` | **0 known CVEs** | All Python virtualenv dependencies verified clean. |
 | **Zero Fake Data Audit** | `.claude/skills/no-fake-data-audit/audit.sh` | **CLEAN (0 hits)** | No unauthorized synthetic fixtures present in production paths. |
 | **Phase 9 Exit Gate** | `./scripts/check-phase.sh 9` | **PHASE 9 GATE: PASS** | All DoD evidence blocks and phase criteria satisfied. |
+| **SOC, Twin, ML & NIDS Suite (2026-11-26)** | `.venv/bin/python -m pytest -q backend/tests/test_soc_engine.py backend/tests/test_ml_and_twin.py backend/tests/test_nids_engine.py backend/tests/test_packet_parser.py backend/tests/test_capture_service.py backend/tests/test_nids_capture_integration.py` | **46 / 46 PASS** | Verified in 12.70s against `cyberguard_x_restore_test`. |
+| **Frontend Checks (2026-11-26)** | `npx tsc --noEmit && npx eslint . && npx vite build` | **PASS (0 errors)** | 2,172 modules built in 623ms after final UI edits. |
 
 ---
 

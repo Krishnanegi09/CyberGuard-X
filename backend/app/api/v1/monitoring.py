@@ -3,7 +3,7 @@ import json
 from dataclasses import asdict
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -53,7 +53,7 @@ def list_org_monitoring_interfaces(
     organization_id: UUID,
     membership=Depends(require_organization_permission("observations.read")),
 ):
-    return sorted(list(monitoring_manager.get_allowed_interfaces()))
+    return monitoring_manager.get_available_allowed_interfaces()
 
 
 @router.get("/interfaces", response_model=list[str])
@@ -62,7 +62,7 @@ def list_monitoring_interfaces(
     scope_id: UUID,
     membership=Depends(require_organization_permission("observations.read")),
 ):
-    return sorted(list(monitoring_manager.get_allowed_interfaces()))
+    return monitoring_manager.get_available_allowed_interfaces()
 
 
 @router.get("/status", response_model=MonitoringStats)
@@ -74,9 +74,16 @@ def monitoring_status(
     service = monitoring_manager.get(organization_id, scope_id)
     if service is None:
         return MonitoringStats(
-            status="stopped", interface=None, captured_packets=0,
-            queued_packets=0, processed_packets=0, dropped_packets=0,
-            ignored_packets=0, processing_errors=0, queue_size=0,
+            status="stopped",
+            interface=None,
+            captured_packets=0,
+            queued_packets=0,
+            processed_packets=0,
+            dropped_packets=0,
+            ignored_packets=0,
+            processing_errors=0,
+            queue_size=0,
+            kernel_capture_status="unavailable",
         )
     return _stats(service)
 
@@ -100,6 +107,8 @@ def start_monitoring(
         service = monitoring_manager.start(
             organization_id, scope_id, payload.interface.strip(), networks, handle_alert
         )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except RuntimeError as exc:
@@ -138,15 +147,28 @@ def get_monitoring_packets(
             "packets": [],
             "total_captured": 0,
             "latest_id": 0,
+            "oldest_retained_id": 0,
+            "newest_retained_id": 0,
+            "retention_gap": False,
+            "dropped_before_cursor": 0,
+            "has_more": False,
+            "history_size": 0,
+            "history_capacity": 2000,
             "is_capturing": False,
         }
-    packets = service.get_packets(since_id=since_id, limit=limit)
+    meta = service.get_packets_with_meta(since_id=since_id, limit=limit)
     stats = service.stats()
-    latest_id = packets[-1]["id"] if packets else since_id
     return {
-        "packets": packets,
+        "packets": meta["packets"],
         "total_captured": stats.captured_packets,
-        "latest_id": latest_id,
+        "latest_id": meta["latest_id"],
+        "oldest_retained_id": meta["oldest_retained_id"],
+        "newest_retained_id": meta["newest_retained_id"],
+        "retention_gap": meta["retention_gap"],
+        "dropped_before_cursor": meta["dropped_before_cursor"],
+        "has_more": meta["has_more"],
+        "history_size": meta["history_size"],
+        "history_capacity": meta["history_capacity"],
         "is_capturing": stats.status == "running",
     }
 
@@ -155,24 +177,43 @@ def get_monitoring_packets(
 def get_monitoring_anomalies(
     organization_id: UUID,
     scope_id: UUID,
+    since_seq: int = Query(default=0, ge=0),
     limit: int = Query(default=50, ge=1, le=200),
     membership=Depends(require_organization_permission("observations.read")),
 ):
     service = monitoring_manager.get(organization_id, scope_id)
     if service is None:
-        return {"anomalies": [], "total_anomalies": 0}
-    anomalies = service.get_anomalies(limit=limit)
-    return {"anomalies": anomalies, "total_anomalies": len(anomalies)}
+        return {"anomalies": [], "total_anomalies": 0, "latest_seq": 0}
+    anomalies = service.get_anomalies(limit=limit, since_seq=since_seq)
+    latest_seq = anomalies[-1]["seq_id"] if anomalies else since_seq
+    return {
+        "anomalies": anomalies,
+        "total_anomalies": len(anomalies),
+        "latest_seq": latest_seq,
+    }
 
 
 @router.get("/stream")
 async def stream_monitoring_packets(
     organization_id: UUID,
     scope_id: UUID,
+    since_id: int = Query(default=0, ge=0),
+    since_seq: int = Query(default=0, ge=0),
+    last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
     membership=Depends(require_organization_permission("observations.read")),
 ):
+    initial_id = since_id
+    if initial_id == 0 and last_event_id is not None:
+        try:
+            parsed = int(last_event_id.strip())
+            if parsed > 0:
+                initial_id = parsed
+        except ValueError:
+            pass
+
     async def event_generator():
-        last_id = 0
+        last_id = initial_id
+        last_anom_seq = since_seq
         while True:
             service = monitoring_manager.get(organization_id, scope_id)
             if service is None:
@@ -180,16 +221,37 @@ async def stream_monitoring_packets(
                 await asyncio.sleep(1.0)
                 continue
 
-            packets = service.get_packets(since_id=last_id, limit=50)
+            meta = service.get_packets_with_meta(since_id=last_id, limit=250)
+            packets = meta["packets"]
+            if meta["retention_gap"]:
+                gap_payload = {
+                    "type": "retention_gap",
+                    "dropped_before_cursor": meta["dropped_before_cursor"],
+                    "oldest_retained_id": meta["oldest_retained_id"],
+                }
+                yield f"data: {json.dumps(gap_payload)}\n\n"
+                if not packets:
+                    last_id = meta["latest_id"]
+
             if packets:
-                last_id = packets[-1]["id"]
-                yield f"data: {json.dumps({'type': 'packets', 'packets': packets})}\n\n"
+                last_id = meta["latest_id"]
+                payload = {
+                    "type": "packets",
+                    "packets": packets,
+                    "latest_id": last_id,
+                    "has_more": meta["has_more"],
+                }
+                yield f"id: {last_id}\ndata: {json.dumps(payload)}\n\n"
 
-            anomalies = service.get_anomalies(limit=20)
+            anomalies = service.get_anomalies(limit=50, since_seq=last_anom_seq)
             if anomalies:
-                yield f"data: {json.dumps({'type': 'anomalies', 'anomalies': anomalies})}\n\n"
+                last_anom_seq = anomalies[-1]["seq_id"]
+                yield f"data: {json.dumps({'type': 'anomalies', 'anomalies': anomalies, 'latest_seq': last_anom_seq})}\n\n"
 
-            await asyncio.sleep(0.3)
+            if meta["has_more"]:
+                await asyncio.sleep(0.02)
+            else:
+                await asyncio.sleep(0.3)
 
     return StreamingResponse(
         event_generator(),

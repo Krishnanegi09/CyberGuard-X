@@ -557,3 +557,19 @@ All active and resolved tickets are formally documented in [TICKETS.md](file:///
 1. Advance Phase 1 RLS tenant isolation verification script (`./scripts/check-phase.sh 1`).
 2. Run continuous end-to-end integration tests between the FastAPI BPF capture collector and the Vite frontend command deck.
 3. Maintain `PROGRESS.md` and `TICKETS.md` after every code modification.
+
+---
+
+## NIDS Packet Visibility & Capture Pipeline Engineering Update (2026-11-28)
+- **Parser (`backend/app/services/monitoring/packet_parser.py`)**: Added IPv4 `icmp`, IPv6 `icmpv6` with `_ICMPv6` and extension header traversal (`HopByHop`, `Routing`, `Fragment`, `DestOpt`), `arp` frame identification, safe L2 metadata (`Ethernet`/`Loopback`), `MalformedPacketError`, and `OBSERVED` provenance.
+- **Capture Service & Kernel BPF (`backend/app/services/monitoring/capture_service.py`)**:
+  - Removed the kernel BPF filter (`filter=None` / `active_capture_filter=None`) so all interface frames reach the capture callback like Wireshark.
+  - Updated `_on_packet()` and `_process_queue()` so all parsed packets on the interface are queued and visible in **All Packets** (`in_scope` tagged), while NIDS rule evaluation, flow tracking, and ML flow classification remain confined to authorized in-scope traffic.
+  - Added per-session counter reset on `start()`, separated session vs lifetime counters, wrapped worker processing in `try ... finally: self._queue.task_done()`, replaced silent `except Exception: pass` with structured logging, exposed ML prediction/confidence when available, and added macOS BPF `BIOCGSTATS` / `BIOCGBLEN` kernel drop/buffer reporting (`kernel_capture_status`, `kernel_capture_drops`, `capture_buffer_bytes`).
+  - Added `get_packets_with_meta()` with `retention_gap` / `dropped_before_cursor` / `has_more` and `since_seq` anomaly cursoring.
+- **API & Streaming (`backend/app/api/v1/monitoring.py`, `backend/app/schemas/monitoring.py`)**: Extended `MonitoringStats`, `/packets`, `/anomalies`, and `/stream` (SSE `since_id`, `Last-Event-ID`, `retention_gap` events, non-repeating anomalies).
+- **Frontend (`frontend/src/NIDSMonitor.tsx`, `frontend/src/services/backendAuth.ts`, `frontend/src/utils/packetStream.ts`)**: Added non-overlapping polling with burst catch-up, packet/anomaly deduplication, retention-gap banner, `ICMP`/`ICMPv6`/`ARP` filters, honest queue & kernel drop reporting, clean Wireshark-style `Info` rows and capture-start state, and **All Packets**, **Threat Analysis**, and **Capture Health** panels.
+- **Verification**:
+  - Backend monitoring tests (`pytest`): **65 passed in 6.96s** (`test_packet_parser.py`, `test_capture_service.py`, `test_capture_pipeline_comprehensive.py`, `test_nids_capture_integration.py`, `test_nids_engine.py`, `test_flow_tracker.py`).
+  - Frontend checks: `node --test tests/packetStream.test.ts` (**2/2 passed**), `npx tsc -b` (clean), `npx eslint .` (clean), `npx vite build` (built in 597ms).
+  - Controlled `lo0` integration test (`127.0.0.0/8` scope, `active_capture_filter=None`): `callback_packets_received=14`, `parsed_packets=14`, `queued_packets=14`, `processed_packets=14`, `kernel_capture_received=14`, `kernel_capture_drops=0`, `capture_buffer_bytes=65535`.

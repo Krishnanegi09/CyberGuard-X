@@ -81,7 +81,7 @@ def test_start_uses_en0_without_storing_packets():
     assert service.status == "running"
     assert len(created) == 1
     assert created[0].iface == "en0"
-    assert created[0].filter == "(net 192.0.2.0/24)"
+    assert created[0].filter is None
     assert created[0].store is False
     assert callable(created[0].callback)
 
@@ -342,7 +342,7 @@ def test_capture_rejects_invalid_cidr():
     assert service.status == "stopped"
 
 
-def test_capture_builds_validated_bpf_filter():
+def test_capture_disables_kernel_bpf_filter_while_keeping_scope():
     factory, created = make_sniffer_factory()
     service = PacketCaptureService(sniffer_factory=factory)
 
@@ -352,14 +352,14 @@ def test_capture_builds_validated_bpf_filter():
     )
 
     assert len(created) == 1
-    assert created[0].filter == (
-        "(net 192.0.2.0/24 or net 2001:db8::/32)"
-    )
+    assert created[0].filter is None
+    assert service.capture_filter is None
+    assert len(service._allowed_networks) == 2
 
     service.stop()
 
 
-def test_out_of_scope_packet_is_not_queued():
+def test_out_of_scope_packet_is_visible_without_nids_alerting():
     observation = make_observation()
     factory, _ = make_sniffer_factory()
 
@@ -370,15 +370,18 @@ def test_out_of_scope_packet_is_not_queued():
 
     service.start("en0", ["198.51.100.0/24"])
     service._on_packet(object())
-
-    stats = service.stats()
+    stats = service.stop()
 
     assert stats.captured_packets == 1
     assert stats.ignored_packets == 1
-    assert stats.queued_packets == 0
+    assert stats.ignored_out_of_scope_packets == 1
+    assert stats.queued_packets == 1
+    assert stats.processed_packets == 1
     assert stats.queue_size == 0
-
-    service.stop()
+    assert len(service.flow_tracker) == 0
+    packets = service.get_packets()
+    assert len(packets) == 1
+    assert packets[0]["in_scope"] is False
 
 
 def test_in_scope_destination_is_accepted():
@@ -453,7 +456,7 @@ def test_scope_accepts_ipv6_destination_when_source_is_ipv4_out_of_scope():
     service.stop()
 
 
-def test_scope_rejects_mixed_version_endpoints_outside_approved_networks():
+def test_scope_tags_mixed_version_endpoints_outside_approved_networks():
     observation = replace(
         make_observation(),
         source_ip="192.0.2.10",
@@ -463,10 +466,12 @@ def test_scope_rejects_mixed_version_endpoints_outside_approved_networks():
     service.start("en0", ["198.51.100.0/24", "2001:db9::/32"])
 
     service._on_packet(object())
+    stats = service.stop()
 
-    assert service.stats().queued_packets == 0
-    assert service.stats().ignored_packets == 1
-    service.stop()
+    assert stats.queued_packets == 1
+    assert stats.ignored_packets == 1
+    assert len(service.flow_tracker) == 0
+    assert service.get_packets()[0]["in_scope"] is False
 
 
 def test_scope_rejects_invalid_observation_ip():

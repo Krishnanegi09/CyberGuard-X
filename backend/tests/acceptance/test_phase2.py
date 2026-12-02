@@ -216,8 +216,11 @@ def test_vertical_slice_e2e(phase2_context, monkeypatch):
 
     # Step 4: Verify NIDS finding generated
     assert len(generated_alerts) > 0
-    primary_alert = generated_alerts[0]
-    assert primary_alert.rule_id in ("NIDS-001", "RULE_PORT_SCAN_VERTICAL")
+    primary_alert = next(
+        (a for a in generated_alerts if a.rule_id in ("NIDS-001", "RULE_PORT_SCAN_VERTICAL")),
+        None,
+    )
+    assert primary_alert is not None
     assert primary_alert.source_ip == attacker_ip
     assert primary_alert.destination_ip == target_ip
 

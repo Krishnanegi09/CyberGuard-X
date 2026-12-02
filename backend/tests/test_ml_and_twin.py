@@ -173,3 +173,110 @@ def test_twin_graph_empty_organization(api_client, monkeypatch):
     assert pred_data["provenance"] == "PREDICTED"
     assert pred_data["prediction"] in {"BENIGN", "ATTACK"}
     assert "explanation" in pred_data
+
+
+def test_twin_live_graph_weaknesses_simulation_and_history(api_client, monkeypatch):
+    client, conn = api_client
+    db = Session(bind=conn, autoflush=False, autocommit=False)
+    try:
+        uid = f"twin-live-{uuid4().hex}"
+        email = f"{uid}@example.com"
+        user = User(
+            full_name="Twin Live Owner",
+            email=email,
+            firebase_uid=uid,
+            is_active=True,
+            is_verified=True,
+        )
+        db.add(user)
+        db.commit()
+    finally:
+        db.close()
+
+    monkeypatch.setattr(
+        "backend.app.api.deps.verify_firebase_id_token",
+        lambda token: {"uid": uid, "sub": uid, "email": email, "email_verified": True},
+    )
+
+    headers = {"Authorization": "Bearer test-firebase-token"}
+    org_res = client.post(
+        "/api/v1/organizations",
+        headers=headers,
+        json={"name": "Live Twin Org", "slug": f"live-twin-{uuid4().hex[:8]}"},
+    )
+    assert org_res.status_code == 201
+    org_id = org_res.json()["id"]
+
+    # Seed observed assets across DMZ and CROWN_JEWELS
+    db = Session(bind=conn, autoflush=False, autocommit=False)
+    try:
+        from uuid import UUID
+
+        dmz_asset = Asset(
+            organization_id=UUID(org_id),
+            ip_address="192.0.2.10",
+            hostname="dmz-edge.local",
+            operating_system="Ubuntu 24.04",
+        )
+        db_asset = Asset(
+            organization_id=UUID(org_id),
+            ip_address="192.0.2.50",
+            hostname="db-core.local",
+            operating_system="Debian 12",
+        )
+        db.add_all([dmz_asset, db_asset])
+        db.flush()
+
+        db.add_all([
+            PortObservation(
+                asset_id=dmz_asset.id,
+                port=21,
+                protocol="tcp",
+                service="ftp",
+                product="vsftpd",
+                version="vsftpd 2.3.4",
+                detection_method="nmap",
+            ),
+            PortObservation(
+                asset_id=db_asset.id,
+                port=5432,
+                protocol="tcp",
+                service="postgresql",
+                product="PostgreSQL",
+                version="16.2",
+                detection_method="nmap",
+            ),
+        ])
+        db.commit()
+    finally:
+        db.close()
+
+    # 1. Verify live Digital Twin graph, sync status, potential CVE, attack path, and resolving snapshot
+    graph_res = client.get(f"/api/v1/organizations/{org_id}/twin/graph", headers=headers)
+    assert graph_res.status_code == 200
+    graph = graph_res.json()
+    assert graph["total_nodes"] == 2
+    assert graph["sync_status"]["sync_state"] == "SYNCHRONIZED"
+    assert graph["predictive_risk"]["provenance"] == "PREDICTED"
+    assert any(w["cve_id"] == "CVE-2011-2523" and w["verification_status"] == "potential" for w in graph["weaknesses"])
+    assert len(graph["attack_paths"]) >= 1
+    assert graph["resolving_snapshot"]["provenance"] == "SIMULATED"
+    assert graph["resolving_snapshot"]["resolved_risk"] < graph["resolving_snapshot"]["baseline_risk"]
+
+    # 2. Verify isolated What-If simulation does not mutate observed tables
+    sim_res = client.post(
+        f"/api/v1/organizations/{org_id}/twin/simulate",
+        headers=headers,
+        json={"scenario": "close_port", "target_port": 21},
+    )
+    assert sim_res.status_code == 200
+    sim = sim_res.json()
+    assert sim["provenance"] == "SIMULATED"
+    assert sim["simulated_risk"] < sim["baseline_risk"]
+
+    # 3. Verify historical reconstruction endpoint
+    hist_res = client.get(f"/api/v1/organizations/{org_id}/twin/history", headers=headers)
+    assert hist_res.status_code == 200
+    hist = hist_res.json()
+    assert hist["total_events"] >= 2
+    assert hist["provenance"] == "DERIVED"

@@ -265,7 +265,12 @@ export default function App() {
 
         {activeNav === 'simulations' && <SimulationsView />}
 
-        {activeNav === 'incidents' && <IncidentsView />}
+        {activeNav === 'incidents' && (
+          <IncidentsView
+            organizationId={selectedOrg?.id || ''}
+            getIdToken={getIdToken}
+          />
+        )}
 
         {activeNav === 'discovery' && (
           <div className="view-container">

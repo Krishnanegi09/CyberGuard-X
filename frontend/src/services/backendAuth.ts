@@ -66,6 +66,34 @@ export interface MonitoringStats {
   ignored_packets: number
   processing_errors: number
   queue_size: number
+  callback_packets_received: number
+  parsed_packets: number
+  queue_dropped_packets: number
+  ignored_non_ip_packets: number
+  ignored_out_of_scope_packets: number
+  malformed_packets: number
+  current_queue_size: number
+  maximum_queue_capacity: number
+  packet_history_size: number
+  packet_history_capacity: number
+  capture_started_at: string | null
+  capture_duration: number
+  capture_interface: string | null
+  active_capture_filter: string | null
+  kernel_capture_received: number | null
+  kernel_capture_drops: number | null
+  kernel_capture_status: 'available' | 'unavailable' | 'unsupported'
+  interface_drop_metrics: Record<string, string | number> | null
+  capture_buffer_bytes: number | null
+  lifetime_callback_packets_received: number
+  lifetime_parsed_packets: number
+  lifetime_queued_packets: number
+  lifetime_processed_packets: number
+  lifetime_queue_dropped_packets: number
+  lifetime_ignored_non_ip_packets: number
+  lifetime_ignored_out_of_scope_packets: number
+  lifetime_malformed_packets: number
+  lifetime_processing_errors: number
 }
 
 export interface NIDSAlert {
@@ -287,6 +315,7 @@ export function updateNIDSAlertStatus(organizationId: string, scopeId: string, a
 export interface WiresharkPacket {
   id: number
   time: string
+  timestamp?: string
   time_rel: number
   source: string
   source_ip: string
@@ -294,18 +323,28 @@ export interface WiresharkPacket {
   destination: string
   destination_ip: string
   destination_port: number | null
+  ip_version?: number
+  network_protocol?: string | null
+  l2_protocol?: string | null
   protocol: string
   length: number
   tcp_flags: number | null
   flags_desc: string
   info: string
+  provenance?: 'OBSERVED'
+  in_scope?: boolean
   is_anomaly: boolean
   anomaly_rule: string | null
+  anomaly_rule_id?: string | null
   anomaly_severity: string | null
+  ml_prediction?: string | null
+  ml_confidence?: number | null
+  ml_model_version_id?: string | null
 }
 
 export interface AnomalyPacketRecord {
   id: string
+  seq_id?: number
   packet_id: number
   timestamp: string
   time: string
@@ -317,18 +356,30 @@ export interface AnomalyPacketRecord {
   protocol: string
   description: string
   evidence: string
+  provenance?: 'DERIVED'
+  ml_prediction?: string | null
+  ml_confidence?: number | null
+  ml_model_version_id?: string | null
 }
 
 export interface PacketsResponse {
   packets: WiresharkPacket[]
   total_captured: number
   latest_id: number
+  oldest_retained_id: number
+  newest_retained_id: number
+  retention_gap: boolean
+  dropped_before_cursor: number
+  has_more: boolean
+  history_size: number
+  history_capacity: number
   is_capturing: boolean
 }
 
 export interface AnomaliesResponse {
   anomalies: AnomalyPacketRecord[]
   total_anomalies: number
+  latest_seq?: number
 }
 
 export function getMonitoringPackets(
@@ -336,7 +387,7 @@ export function getMonitoringPackets(
   scopeId: string,
   idToken: string,
   sinceId = 0,
-  limit = 100,
+  limit = 250,
 ): Promise<PacketsResponse> {
   const query = new URLSearchParams({
     since_id: String(sinceId),
@@ -353,8 +404,12 @@ export function getMonitoringAnomalies(
   scopeId: string,
   idToken: string,
   limit = 50,
+  sinceSeq = 0,
 ): Promise<AnomaliesResponse> {
-  const query = new URLSearchParams({ limit: String(limit) })
+  const query = new URLSearchParams({
+    limit: String(limit),
+    since_seq: String(sinceSeq),
+  })
   return authenticatedRequest<AnomaliesResponse>(
     `/organizations/${encodeURIComponent(organizationId)}/network-scopes/${encodeURIComponent(scopeId)}/monitoring/anomalies?${query.toString()}`,
     idToken,

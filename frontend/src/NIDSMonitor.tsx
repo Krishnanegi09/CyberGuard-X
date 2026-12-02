@@ -17,6 +17,7 @@ import {
   X,
   Lock,
   Check,
+  HeartPulse,
 } from 'lucide-react'
 import {
   BackendRequestError,
@@ -34,6 +35,7 @@ import {
   type WiresharkPacket,
   type AnomalyPacketRecord,
 } from './services/backendAuth'
+import { filterPacketList, mergeUniquePackets } from './utils/packetStream'
 import './NIDSMonitor.css'
 
 interface Props {
@@ -52,6 +54,34 @@ const emptyStats: MonitoringStats = {
   ignored_packets: 0,
   processing_errors: 0,
   queue_size: 0,
+  callback_packets_received: 0,
+  parsed_packets: 0,
+  queue_dropped_packets: 0,
+  ignored_non_ip_packets: 0,
+  ignored_out_of_scope_packets: 0,
+  malformed_packets: 0,
+  current_queue_size: 0,
+  maximum_queue_capacity: 16384,
+  packet_history_size: 0,
+  packet_history_capacity: 2000,
+  capture_started_at: null,
+  capture_duration: 0,
+  capture_interface: null,
+  active_capture_filter: null,
+  kernel_capture_received: null,
+  kernel_capture_drops: null,
+  kernel_capture_status: 'unavailable',
+  interface_drop_metrics: null,
+  capture_buffer_bytes: null,
+  lifetime_callback_packets_received: 0,
+  lifetime_parsed_packets: 0,
+  lifetime_queued_packets: 0,
+  lifetime_processed_packets: 0,
+  lifetime_queue_dropped_packets: 0,
+  lifetime_ignored_non_ip_packets: 0,
+  lifetime_ignored_out_of_scope_packets: 0,
+  lifetime_malformed_packets: 0,
+  lifetime_processing_errors: 0,
 }
 
 const DEFAULT_INTERFACES = ['en0', 'lo0', 'en1', 'en2', 'bridge0', 'utun0', 'utun1']
@@ -77,11 +107,12 @@ export default function NIDSMonitor({
   const [availableInterfaces, setAvailableInterfaces] = useState<string[]>(DEFAULT_INTERFACES)
   const [scopes, setScopes] = useState<NetworkScope[]>([])
   const [activeScopeId, setActiveScopeId] = useState(
-    isValidUUID(initialScopeId) ? initialScopeId : ''
+    isValidUUID(initialScopeId) ? initialScopeId : '',
   )
   const [busy, setBusy] = useState(false)
   const [scanningIfaces, setScanningIfaces] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [streamWarning, setStreamWarning] = useState<string | null>(null)
 
   // Wireshark Live Packet Stream State
   const [packets, setPackets] = useState<WiresharkPacket[]>([])
@@ -90,7 +121,14 @@ export default function NIDSMonitor({
   const [autoScroll, setAutoScroll] = useState<boolean>(true)
   const [protocolFilter, setProtocolFilter] = useState<string>('ALL')
   const [searchQuery, setSearchQuery] = useState<string>('')
+  const [retentionGapCount, setRetentionGapCount] = useState<number>(0)
+  const [historyMeta, setHistoryMeta] = useState<{ size: number; capacity: number }>({
+    size: 0,
+    capacity: 2000,
+  })
   const latestPacketIdRef = useRef<number>(0)
+  const latestAnomalySeqRef = useRef<number>(0)
+  const pollInFlightRef = useRef<boolean>(false)
   const tableContainerRef = useRef<HTMLDivElement>(null)
 
   // Packet ingestion rate & UI feedback states
@@ -139,8 +177,8 @@ export default function NIDSMonitor({
     try {
       const token = await getIdToken()
       const url = isValidUUID(activeScopeId)
-        ? `/api/v1/organizations/${encodeURIComponent(organizationId)}/network-scopes/${encodeURIComponent(activeScopeId)}/monitoring/interfaces`
-        : `/api/v1/organizations/${encodeURIComponent(organizationId)}/monitoring/interfaces`
+        ? `/api-backend/api/v1/organizations/${encodeURIComponent(organizationId)}/network-scopes/${encodeURIComponent(activeScopeId)}/monitoring/interfaces`
+        : `/api-backend/api/v1/organizations/${encodeURIComponent(organizationId)}/monitoring/interfaces`
       const res = await fetch(url, {
         headers: { Authorization: `Bearer ${token}` },
       })
@@ -165,8 +203,8 @@ export default function NIDSMonitor({
       try {
         const token = await getIdToken()
         const url = isValidUUID(activeScopeId)
-          ? `/api/v1/organizations/${encodeURIComponent(organizationId)}/network-scopes/${encodeURIComponent(activeScopeId)}/monitoring/interfaces`
-          : `/api/v1/organizations/${encodeURIComponent(organizationId)}/monitoring/interfaces`
+          ? `/api-backend/api/v1/organizations/${encodeURIComponent(organizationId)}/network-scopes/${encodeURIComponent(activeScopeId)}/monitoring/interfaces`
+          : `/api-backend/api/v1/organizations/${encodeURIComponent(organizationId)}/monitoring/interfaces`
         const res = await fetch(url, {
           headers: { Authorization: `Bearer ${token}` },
         })
@@ -238,45 +276,90 @@ export default function NIDSMonitor({
     }
   }, [refresh, organizationId, activeScopeId])
 
-  // Fast real-time packet & anomaly ingestion loop while running
+  // Non-overlapping real-time packet & anomaly ingestion loop while running
   useEffect(() => {
     if (!isValidUUID(organizationId) || !isValidUUID(activeScopeId) || stats.status !== 'running') {
       return
     }
 
     let active = true
+    let timerId: number | undefined
+
     const pollPackets = async () => {
+      if (!active || pollInFlightRef.current) return
+      pollInFlightRef.current = true
+      let nextDelay = 800
+
       try {
         const token = await getIdToken()
         const [pktsResp, anomsResp] = await Promise.all([
-          getMonitoringPackets(organizationId, activeScopeId, token, latestPacketIdRef.current, 100),
-          getMonitoringAnomalies(organizationId, activeScopeId, token, 50),
+          getMonitoringPackets(organizationId, activeScopeId, token, latestPacketIdRef.current, 250),
+          getMonitoringAnomalies(organizationId, activeScopeId, token, 50, latestAnomalySeqRef.current),
         ])
 
         if (!active) return
 
+        setStreamWarning(null)
+        setHistoryMeta({
+          size: pktsResp.history_size ?? 0,
+          capacity: pktsResp.history_capacity ?? 2000,
+        })
+
+        if (pktsResp.retention_gap) {
+          setRetentionGapCount((prev) => prev + (pktsResp.dropped_before_cursor || 1))
+        }
+
         if (pktsResp.packets.length > 0) {
           latestPacketIdRef.current = pktsResp.latest_id
-          setPackets((prev) => {
-            const combined = [...prev, ...pktsResp.packets]
-            return combined.slice(-1000)
-          })
+          setPackets((prev) => mergeUniquePackets(prev, pktsResp.packets, 1000))
+        } else if (pktsResp.retention_gap && pktsResp.latest_id > latestPacketIdRef.current) {
+          latestPacketIdRef.current = pktsResp.latest_id
+        }
+
+        if (pktsResp.has_more) {
+          nextDelay = 50
         }
 
         if (anomsResp.anomalies.length > 0) {
-          setAnomalies(anomsResp.anomalies)
+          if (typeof anomsResp.latest_seq === 'number' && anomsResp.latest_seq > latestAnomalySeqRef.current) {
+            latestAnomalySeqRef.current = anomsResp.latest_seq
+          }
+          setAnomalies((prev) => {
+            const seen = new Set(prev.map((a) => a.id))
+            const next = [...prev]
+            for (const anom of anomsResp.anomalies) {
+              if (!seen.has(anom.id)) {
+                seen.add(anom.id)
+                next.push(anom)
+              }
+            }
+            return next.slice(-200)
+          })
         }
       } catch (e) {
-        console.warn('Failed real-time packet poll', e)
+        if (active) {
+          nextDelay = 1600
+          setStreamWarning(
+            e instanceof BackendRequestError
+              ? `Stream poll error: ${e.message}`
+              : 'Temporary packet polling interruption; retrying...',
+          )
+        }
+      } finally {
+        pollInFlightRef.current = false
+        if (active) {
+          timerId = window.setTimeout(() => void pollPackets(), nextDelay)
+        }
       }
     }
 
-    const interval = window.setInterval(() => void pollPackets(), 800)
     void pollPackets()
 
     return () => {
       active = false
-      window.clearInterval(interval)
+      if (timerId !== undefined) {
+        window.clearTimeout(timerId)
+      }
     }
   }, [organizationId, activeScopeId, stats.status, getIdToken])
 
@@ -295,8 +378,12 @@ export default function NIDSMonitor({
         setPacketRate(0)
       } else {
         latestPacketIdRef.current = 0
+        latestAnomalySeqRef.current = 0
         setPackets([])
         setAnomalies([])
+        setSelectedPacket(null)
+        setRetentionGapCount(0)
+        setStreamWarning(null)
         const next = await startMonitoring(organizationId, activeScopeId, networkInterface, token)
         setStats(next)
         prevCountRef.current = 0
@@ -344,10 +431,9 @@ export default function NIDSMonitor({
   // Active selected scope entity
   const currentScope = useMemo(
     () => scopes.find((s) => s.id === activeScopeId),
-    [scopes, activeScopeId]
+    [scopes, activeScopeId],
   )
 
-  // Scope option formatter: Keep select clean and compact
   const getScopeOptionLabel = (s: NetworkScope) => {
     if (!s.cidr_ranges || s.cidr_ranges.length === 0) return `${s.name} (No CIDRs)`
     if (s.cidr_ranges.length === 1) return `${s.name} (${s.cidr_ranges[0]})`
@@ -363,6 +449,9 @@ export default function NIDSMonitor({
       DNS: 0,
       TLS: 0,
       HTTP: 0,
+      ICMP: 0,
+      ICMPV6: 0,
+      ARP: 0,
       ANOMALIES: 0,
     }
     for (const p of packets) {
@@ -371,36 +460,33 @@ export default function NIDSMonitor({
       if (proto.includes('DNS')) counts.DNS++
       else if (proto.includes('TLS')) counts.TLS++
       else if (proto.includes('HTTP')) counts.HTTP++
+      else if (proto === 'ICMPV6') counts.ICMPV6++
+      else if (proto === 'ICMP') counts.ICMP++
+      else if (proto === 'ARP') counts.ARP++
       else if (proto === 'UDP') counts.UDP++
       else if (proto === 'TCP') counts.TCP++
     }
     return counts
   }, [packets])
 
-  // Filter packets based on protocol pill and search text
-  const filteredPackets = useMemo(() => {
-    return packets.filter((p) => {
-      if (protocolFilter !== 'ALL') {
-        if (protocolFilter === 'ANOMALIES') {
-          if (!p.is_anomaly) return false
-        } else if (!p.protocol.toUpperCase().includes(protocolFilter)) {
-          return false
-        }
-      }
-      if (!searchQuery.trim()) return true
-      const q = searchQuery.toLowerCase()
-      return (
-        p.source.toLowerCase().includes(q) ||
-        p.destination.toLowerCase().includes(q) ||
-        p.protocol.toLowerCase().includes(q) ||
-        p.info.toLowerCase().includes(q) ||
-        (p.flags_desc && p.flags_desc.toLowerCase().includes(q))
-      )
-    })
-  }, [packets, protocolFilter, searchQuery])
+  const filteredPackets = useMemo(
+    () => filterPacketList(packets, protocolFilter, searchQuery),
+    [packets, protocolFilter, searchQuery],
+  )
 
   const activeAlerts = alerts.filter((alert) => alert.status !== 'resolved').length
   const isRunning = stats.status === 'running'
+  const queueDrops = stats.queue_dropped_packets ?? stats.dropped_packets
+
+  const dropBadgeText = (() => {
+    if (queueDrops > 0) return `${queueDrops} Queue Drops`
+    if (stats.kernel_capture_status === 'available' && stats.kernel_capture_drops !== null) {
+      return stats.kernel_capture_drops === 0
+        ? '0 Queue / 0 BPF Drops'
+        : `${stats.kernel_capture_drops} BPF Drops`
+    }
+    return '0 Queue Drops (BPF Unverified)'
+  })()
 
   return (
     <section className="nids-monitor-section">
@@ -445,7 +531,6 @@ export default function NIDSMonitor({
               : 'Select network interface and initialize packet ingestion session.'}
           </span>
 
-          {/* Active Scope CIDRs Badge Bar */}
           {currentScope && currentScope.cidr_ranges.length > 0 && (
             <div className="nids-scope-cidr-tags">
               <span className="nids-cidr-label">BPF Scope:</span>
@@ -467,7 +552,6 @@ export default function NIDSMonitor({
         </div>
 
         <div className="nids-control-actions">
-          {/* Scope Dropdown */}
           {scopes.length > 0 && (
             <div className="interface-input-wrap">
               <label className="interface-input-label" htmlFor="nids-scope-select">
@@ -490,7 +574,6 @@ export default function NIDSMonitor({
             </div>
           )}
 
-          {/* Device Dropdown scanning all available options */}
           <div className="interface-input-wrap">
             <div className="interface-input-label-row">
               <label className="interface-input-label" htmlFor="nids-iface-select">
@@ -540,7 +623,6 @@ export default function NIDSMonitor({
         </div>
       </div>
 
-      {/* Action Toast Feedback */}
       {actionFeedback && (
         <div className="nids-action-toast" role="status">
           <Check size={14} />
@@ -555,20 +637,40 @@ export default function NIDSMonitor({
         </div>
       )}
 
+      {streamWarning && (
+        <div className="nids-retention-banner" role="status">
+          <AlertTriangle size={14} />
+          <span>{streamWarning}</span>
+        </div>
+      )}
+
+      {retentionGapCount > 0 && (
+        <div className="nids-retention-banner" role="status">
+          <AlertTriangle size={14} />
+          <span>
+            History retention gap detected: {retentionGapCount} older packet(s) were evicted from the backend ring buffer ({historyMeta.capacity} max) before polling caught up.
+          </span>
+        </div>
+      )}
+
       {/* 4-Metric Grid */}
       <div className="nids-metrics-grid">
         <article className="nids-metric-card card-captured">
           <div className="nids-metric-header">
             <span className="nids-metric-label" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
               <Activity size={13} style={{ color: '#00f0ff' }} />
-              Packets Captured
+              Packets Received
             </span>
             <span className={`nids-metric-badge ${isRunning ? 'live' : ''}`}>
               {isRunning ? (packetRate > 0 ? `${packetRate} pkts/s` : 'Active stream') : 'Offline'}
             </span>
           </div>
-          <span className="nids-metric-value">{stats.captured_packets.toLocaleString()}</span>
-          <span className="nids-metric-sub">Raw link-layer frames observed</span>
+          <span className="nids-metric-value">
+            {(stats.callback_packets_received || stats.captured_packets).toLocaleString()}
+          </span>
+          <span className="nids-metric-sub">
+            {stats.parsed_packets.toLocaleString()} parsed · {stats.ignored_out_of_scope_packets.toLocaleString()} out-of-scope
+          </span>
         </article>
 
         <article className="nids-metric-card card-processed">
@@ -578,13 +680,15 @@ export default function NIDSMonitor({
               Packets Processed
             </span>
             <span className="nids-metric-badge">
-              {stats.captured_packets > 0
-                ? `${Math.min(100, Math.round((stats.processed_packets / stats.captured_packets) * 100))}% Decoded`
-                : '100% Ready'}
+              {stats.queued_packets > 0
+                ? `${Math.min(100, Math.round((stats.processed_packets / stats.queued_packets) * 100))}% Queued`
+                : 'Ready'}
             </span>
           </div>
           <span className="nids-metric-value">{stats.processed_packets.toLocaleString()}</span>
-          <span className="nids-metric-sub">Decoded through inspection rules</span>
+          <span className="nids-metric-sub">
+            {stats.processing_errors} errors · {stats.malformed_packets} malformed
+          </span>
         </article>
 
         <article className={`nids-metric-card card-alerts ${activeAlerts > 0 ? 'has-alerts' : ''}`}>
@@ -600,37 +704,35 @@ export default function NIDSMonitor({
           <span className={`nids-metric-value ${activeAlerts > 0 ? 'attention' : ''}`}>
             {activeAlerts}
           </span>
-          <span className="nids-metric-sub">{alerts.length} total event detections</span>
+          <span className="nids-metric-sub">{alerts.length} total persistent detections</span>
         </article>
 
         <article className="nids-metric-card card-drops">
           <div className="nids-metric-header">
             <span className="nids-metric-label" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
               <Layers size={13} style={{ color: '#a855f7' }} />
-              Queue Drops
+              Queue &amp; Kernel Drops
             </span>
-            <span className="nids-metric-badge">
-              {stats.dropped_packets === 0 ? '0% Loss' : `${stats.dropped_packets} Dropped`}
-            </span>
+            <span className="nids-metric-badge">{dropBadgeText}</span>
           </div>
-          <span className="nids-metric-value">{stats.dropped_packets.toLocaleString()}</span>
-          <span className="nids-metric-sub">{stats.queue_size} frames currently buffered</span>
+          <span className="nids-metric-value">{queueDrops.toLocaleString()}</span>
+          <span className="nids-metric-sub">
+            Queue {stats.current_queue_size ?? stats.queue_size}/{stats.maximum_queue_capacity}
+          </span>
         </article>
       </div>
 
       {/* =================================================================== */}
-      {/* 1. WIRESHARK-STYLE LIVE PACKET STREAM WINDOW                       */}
+      {/* A. ALL PACKETS — WIRESHARK-STYLE LIVE PACKET STREAM                 */}
       {/* =================================================================== */}
       <div className="wireshark-window">
-        {/* Toolbar */}
         <div className="wireshark-toolbar">
           <div className="wireshark-toolbar-left">
             <div className="wireshark-title-tag">
               <Terminal size={14} />
-              <span>PACKET STREAM</span>
+              <span>ALL PACKETS</span>
             </div>
 
-            {/* Display Filter Input */}
             <div className="wireshark-filter-bar">
               <Search size={13} style={{ color: '#64748b' }} />
               <input
@@ -652,9 +754,8 @@ export default function NIDSMonitor({
               )}
             </div>
 
-            {/* Protocol Quick-Filter Chips */}
             <div className="wireshark-protocol-pills">
-              {(['ALL', 'TCP', 'UDP', 'DNS', 'TLS', 'HTTP', 'ANOMALIES'] as const).map((proto) => {
+              {(['ALL', 'TCP', 'UDP', 'DNS', 'TLS', 'HTTP', 'ICMP', 'ICMPV6', 'ARP', 'ANOMALIES'] as const).map((proto) => {
                 const count = protocolCounts[proto] || 0
                 return (
                   <button
@@ -663,7 +764,7 @@ export default function NIDSMonitor({
                     className={`ws-proto-btn ${protocolFilter === proto ? 'active' : ''} ${proto === 'ANOMALIES' ? 'proto-anomaly' : ''}`}
                     onClick={() => setProtocolFilter(proto)}
                   >
-                    <span>{proto}</span>
+                    <span>{proto === 'ICMPV6' ? 'ICMPv6' : proto}</span>
                     {count > 0 && <span className="ws-proto-badge">{count}</span>}
                   </button>
                 )
@@ -672,8 +773,8 @@ export default function NIDSMonitor({
           </div>
 
           <div className="wireshark-toolbar-right">
-            <span className="ws-frames-pill">
-              <strong>{filteredPackets.length}</strong> / {packets.length} frames
+            <span className="ws-frames-pill" title="Displayed / Buffered in UI (Backend ring buffer retention)">
+              <strong>{filteredPackets.length}</strong> / {packets.length} UI ({historyMeta.size}/{historyMeta.capacity} retained)
             </span>
 
             <button
@@ -699,7 +800,6 @@ export default function NIDSMonitor({
           </div>
         </div>
 
-        {/* Wireshark Packet Table */}
         <div className="wireshark-table-container" ref={tableContainerRef}>
           <table className="wireshark-table">
             <thead>
@@ -722,17 +822,8 @@ export default function NIDSMonitor({
                       <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '10px' }}>
                         <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: '#94a3b8', fontWeight: 500 }}>
                           <span style={{ display: 'inline-block', width: 8, height: 8, borderRadius: '50%', backgroundColor: '#00D4FF', boxShadow: '0 0 8px #00D4FF' }} />
-                          Waiting for network frames matching active filter...
+                          Waiting for network frames...
                         </div>
-                        {stats.captured_packets === 0 && (
-                          <div style={{ fontSize: '12px', maxWidth: '600px', margin: '4px auto 0', color: '#94a3b8', lineHeight: 1.6, background: 'rgba(15, 23, 42, 0.6)', padding: '12px 18px', borderRadius: '8px', border: '1px solid rgba(0, 212, 255, 0.15)', textAlign: 'left' }}>
-                            <div style={{ color: '#00D4FF', fontWeight: 600, marginBottom: '4px', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                              <ShieldAlert size={14} />
-                              Scope Isolation Active (Kernel BPF Filter)
-                            </div>
-                            CYBERGUARD-X strictly confines packet sniffing to approved CIDRs of the active scope. If your device is connected to a cellular hotspot or different subnet, or if you want to inspect local frontend/API traffic, add that CIDR in <strong style={{ color: '#f1f5f9' }}>Scopes &amp; Scans</strong> or select loopback interface <code style={{ color: '#00D4FF', background: 'rgba(0,212,255,0.1)', padding: '1px 5px', borderRadius: 4 }}>lo0</code>.
-                          </div>
-                        )}
                       </div>
                     ) : (
                       'Sensor is idle. Select device and click "Start Capture" to begin observing live traffic.'
@@ -740,7 +831,7 @@ export default function NIDSMonitor({
                   </td>
                 </tr>
               ) : (
-                filteredPackets.map((pkt, idx) => {
+                filteredPackets.map((pkt) => {
                   const isSelected = selectedPacket?.id === pkt.id
                   const protoLower = pkt.protocol.toLowerCase()
                   const rowClass = pkt.is_anomaly
@@ -757,7 +848,7 @@ export default function NIDSMonitor({
 
                   return (
                     <tr
-                      key={`${pkt.id}-${idx}`}
+                      key={pkt.id}
                       className={`ws-row ${rowClass} ${isSelected ? 'selected' : ''}`}
                       onClick={() => setSelectedPacket(isSelected ? null : pkt)}
                     >
@@ -784,7 +875,6 @@ export default function NIDSMonitor({
           </table>
         </div>
 
-        {/* Selected Packet Inspector */}
         {selectedPacket && (
           <div className="packet-inspector">
             <div className="packet-inspector-header">
@@ -896,9 +986,26 @@ export default function NIDSMonitor({
                     <span className="inspector-field-value" style={{ color: '#fb7185' }}>{selectedPacket.anomaly_rule}</span>
                   </div>
                 )}
+                {selectedPacket.ml_prediction && (
+                  <div className="inspector-field">
+                    <span className="inspector-field-label">ML Classification (PREDICTED):</span>
+                    <span className="inspector-field-value">
+                      {selectedPacket.ml_prediction}
+                      {selectedPacket.ml_confidence !== null && selectedPacket.ml_confidence !== undefined
+                        ? ` (${Math.round(selectedPacket.ml_confidence * 100)}%)`
+                        : ''}
+                    </span>
+                  </div>
+                )}
                 <div className="inspector-field">
                   <span className="inspector-field-label">Data Provenance:</span>
-                  <span className="inspector-field-value">OBSERVED</span>
+                  <span className="inspector-field-value">{selectedPacket.provenance ?? 'OBSERVED'}</span>
+                </div>
+                <div className="inspector-field">
+                  <span className="inspector-field-label">Scope Status:</span>
+                  <span className="inspector-field-value">
+                    {selectedPacket.in_scope === false ? 'OUT-OF-SCOPE (Display Only)' : 'IN-SCOPE (NIDS Inspected)'}
+                  </span>
                 </div>
               </div>
             </div>
@@ -907,13 +1014,13 @@ export default function NIDSMonitor({
       </div>
 
       {/* =================================================================== */}
-      {/* 2. DEDICATED BOTTOM WINDOW: ANOMALY & INTRUSION PACKETS (NIDS)      */}
+      {/* B. THREAT ANALYSIS — ANOMALY & INTRUSION PACKETS                    */}
       {/* =================================================================== */}
       <div className={`anomalies-bottom-window ${anomalies.length === 0 ? 'clean-state' : ''}`}>
         <div className="anomalies-header">
           <div className="anomalies-title">
             <ShieldAlert size={16} />
-            <span>DETECTED THREAT &amp; ANOMALY PACKETS (LINK-LAYER NIDS)</span>
+            <span>THREAT ANALYSIS — DETECTED ANOMALY PACKETS (NIDS + ML)</span>
           </div>
           <span className="anomalies-count-tag">
             {anomalies.length === 0 ? '0 Anomaly Detections' : `${anomalies.length} Flagged Events`}
@@ -925,9 +1032,9 @@ export default function NIDSMonitor({
             <div className="anomalies-compact-empty">
               <div className="anomalies-empty-indicator">
                 <CheckCircle2 size={16} style={{ color: '#34d399' }} />
-                <span className="anomalies-empty-title">All Monitored Traffic Compliant</span>
+                <span className="anomalies-empty-title">No Suspicious Packets Detected</span>
                 <span className="anomalies-empty-desc">
-                  0 signature violations detected across current BPF scope.
+                  Normal traffic remains visible in All Packets above; 0 NIDS rule or ML threshold violations in this session.
                 </span>
               </div>
             </div>
@@ -937,7 +1044,7 @@ export default function NIDSMonitor({
                 <tr>
                   <th style={{ width: '65px' }}>Packet #</th>
                   <th style={{ width: '75px' }}>Time</th>
-                  <th style={{ width: '145px' }}>Rule Signature</th>
+                  <th style={{ width: '145px' }}>Rule / ML</th>
                   <th style={{ width: '75px' }}>Severity</th>
                   <th style={{ width: '185px' }}>Offender ➔ Target</th>
                   <th style={{ minWidth: '200px' }}>Violation Evidence &amp; Description</th>
@@ -951,6 +1058,14 @@ export default function NIDSMonitor({
                     <td>{anom.time}</td>
                     <td>
                       <span className="anomaly-rule-tag" title={anom.name}>{anom.name}</span>
+                      {anom.ml_prediction && (
+                        <div className="anomaly-ml-meta">
+                          ML: {anom.ml_prediction}
+                          {anom.ml_confidence !== null && anom.ml_confidence !== undefined
+                            ? ` (${Math.round(anom.ml_confidence * 100)}%)`
+                            : ''}
+                        </div>
+                      )}
                     </td>
                     <td>
                       <span className={`nids-severity-tag ${anom.severity.toLowerCase()}`}>
@@ -983,6 +1098,88 @@ export default function NIDSMonitor({
                 ))}
               </tbody>
             </table>
+          )}
+        </div>
+      </div>
+
+      {/* =================================================================== */}
+      {/* C. CAPTURE HEALTH — PIPELINE DIAGNOSTICS & HONEST DROP REPORTING    */}
+      {/* =================================================================== */}
+      <div className="nids-health-card">
+        <div className="nids-alerts-heading">
+          <h3 className="nids-alerts-title" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <HeartPulse size={16} style={{ color: '#00f0ff' }} />
+            Capture Health &amp; Pipeline Diagnostics
+          </h3>
+          <span className="records-count-pill">
+            {stats.capture_duration.toFixed(1)}s session · Kernel BPF: {stats.kernel_capture_status}
+          </span>
+        </div>
+
+        <div className="nids-health-grid">
+          <div className="nids-health-item">
+            <span className="nids-health-label">Callback Received</span>
+            <span className="nids-health-val">{(stats.callback_packets_received || stats.captured_packets).toLocaleString()}</span>
+          </div>
+          <div className="nids-health-item">
+            <span className="nids-health-label">Parsed Packets</span>
+            <span className="nids-health-val">{stats.parsed_packets.toLocaleString()}</span>
+          </div>
+          <div className="nids-health-item">
+            <span className="nids-health-label">Processed Packets</span>
+            <span className="nids-health-val">{stats.processed_packets.toLocaleString()}</span>
+          </div>
+          <div className="nids-health-item">
+            <span className="nids-health-label">Queue Drops</span>
+            <span className="nids-health-val">{queueDrops.toLocaleString()}</span>
+          </div>
+          <div className="nids-health-item">
+            <span className="nids-health-label">Ignored (Non-IP)</span>
+            <span className="nids-health-val">{stats.ignored_non_ip_packets.toLocaleString()}</span>
+          </div>
+          <div className="nids-health-item">
+            <span className="nids-health-label">Ignored (Out-of-Scope)</span>
+            <span className="nids-health-val">{stats.ignored_out_of_scope_packets.toLocaleString()}</span>
+          </div>
+          <div className="nids-health-item">
+            <span className="nids-health-label">Malformed Packets</span>
+            <span className="nids-health-val">{stats.malformed_packets.toLocaleString()}</span>
+          </div>
+          <div className="nids-health-item">
+            <span className="nids-health-label">Processing Errors</span>
+            <span className="nids-health-val">{stats.processing_errors.toLocaleString()}</span>
+          </div>
+          <div className="nids-health-item">
+            <span className="nids-health-label">Queue Usage</span>
+            <span className="nids-health-val">{stats.current_queue_size} / {stats.maximum_queue_capacity}</span>
+          </div>
+          <div className="nids-health-item">
+            <span className="nids-health-label">Kernel BPF Drops</span>
+            <span className="nids-health-val">
+              {stats.kernel_capture_status === 'available' && stats.kernel_capture_drops !== null
+                ? `${stats.kernel_capture_drops.toLocaleString()} / ${stats.kernel_capture_received?.toLocaleString() ?? '?'} recv`
+                : 'Unavailable'}
+            </span>
+          </div>
+          <div className="nids-health-item">
+            <span className="nids-health-label">Retention Gaps</span>
+            <span className="nids-health-val">{retentionGapCount.toLocaleString()}</span>
+          </div>
+          <div className="nids-health-item">
+            <span className="nids-health-label">Capture Interface</span>
+            <span className="nids-health-val mono">{stats.capture_interface ?? stats.interface ?? 'None'}</span>
+          </div>
+        </div>
+
+        <div className="nids-health-filter-row">
+          <span className="nids-health-label">Kernel BPF Filter:</span>
+          <code className="nids-health-filter-code">
+            {stats.active_capture_filter ?? 'Disabled (unfiltered interface capture; app-level CIDR scope active)'}
+          </code>
+          {stats.capture_buffer_bytes !== null && (
+            <span className="nids-health-buf">
+              BPF Buffer: {(stats.capture_buffer_bytes / 1024).toFixed(1)} KiB
+            </span>
           )}
         </div>
       </div>

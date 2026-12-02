@@ -190,8 +190,11 @@ def test_demo_runbook_smoke(phase9_context):
             generated_alerts.extend(alerts)
 
     assert len(generated_alerts) > 0
-    candidate = generated_alerts[0]
-    assert candidate.rule_id in ("RULE_PORT_SCAN_VERTICAL", "NIDS-001")
+    candidate = next(
+        (a for a in generated_alerts if a.rule_id in ("RULE_PORT_SCAN_VERTICAL", "NIDS-001")),
+        None,
+    )
+    assert candidate is not None
 
     # 6. Finding evidence & MITRE ATT&CK linking
     persist_nids_alert(

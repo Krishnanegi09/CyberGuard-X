@@ -16,6 +16,7 @@ from backend.app.api.v1.monitoring import (
 from backend.app.api.v1.network_scopes import router as network_scopes_router
 from backend.app.api.v1.nids import router as nids_router
 from backend.app.api.v1.organizations import router as organizations_router
+from backend.app.api.v1.soc import router as soc_router
 from backend.app.api.v1.twin import router as twin_router
 from backend.app.core.config import settings
 from backend.app.db.session import engine
@@ -90,6 +91,11 @@ app.include_router(
 
 app.include_router(
     twin_router,
+    prefix="/api/v1",
+)
+
+app.include_router(
+    soc_router,
     prefix="/api/v1",
 )
 
